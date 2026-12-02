@@ -279,7 +279,9 @@ int main() {
     ("ok_struct_member", """
 typedef struct node { int num; struct node *next; } Node, *LinkList;
 int main() {
-    LinkList p;
+    Node a, b;
+    a.next = &b;
+    LinkList p = &a;
     p->num = 1;
     p->next->num = 2;
     return 0;

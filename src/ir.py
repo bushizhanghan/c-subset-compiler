@@ -190,10 +190,17 @@ class IRGen:
                 tag = getattr(d, "tag", "") or ""
                 names = [mname for _, mname in
                          (getattr(d, "members", None) or [])]
-                if tag:
+                # 空成员表不能覆盖已有布局：`struct Point {..};`
+                # 之后再来 `typedef struct Point PointT;`，
+                # 后者的 StructDef 没带成员体，会把 Point 的成员
+                # 表清空（实测 typedef_chain 报「没有成员 '0'」）。
+                if tag and names:
+                    self._struct_members[tag] = names
+                elif tag and tag not in self._struct_members:
                     self._struct_members[tag] = names
                 for alias, _ty in (getattr(d, "typedefs", None) or []):
-                    self._struct_members[alias] = names
+                    if names:
+                        self._struct_members[alias] = names
         # 全局变量必须先进 IR：否则后端看不到初始化处，
         # 函数里引用全局变量时会去读一块未初始化的栈内存。
         # 早期版本只遍历函数，全局声明整个丢掉，
@@ -628,7 +635,11 @@ class IRGen:
             return repr(e.value) if e.is_float else str(e.value)
 
         if isinstance(e, Str):
-            return f'"{e.value}"'
+            # IR 是行式文本：字面量里的换行/制表必须转义，
+            # 否则一条指令被拆成多行（codegen 的 _unescape_str 负责还原）。
+            s = (e.value.replace("\\", "\\\\").replace('"', '\\"')
+                 .replace("\n", "\\n").replace("\t", "\\t"))
+            return f'"{s}"'
 
         if isinstance(e, Ident):
             # 枚举成员在使用处就是 int 常量（C 语义：enum 常量
@@ -836,6 +847,7 @@ class IRGen:
                 if isinstance(e.value, Ident):
                     src_ty = self.vtypes.get(e.value.name)
                 if (_is_struct_type(tgt_ty)
+                        and not getattr(tgt_ty, "ptr", 0)
                         and _is_struct_type(src_ty or tgt_ty)):
                     self.emit("structcopy", dst=tgt, a1=v,
                               line=e.line)

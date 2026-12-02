@@ -313,6 +313,11 @@ class Parser:
         # 已知的 typedef 类型名。解析到 typedef 时登记，
         # 用于区分 (LinkList)x 和 (*(init))() —— 后者不是类型转换。
         self.known_types = set(self.BUILTIN_TYPEDEFS)
+        # typedef 名 -> 原类型。typedef struct Point PointT 之后，
+        # `PointT pt` 必须还原成 "struct Point"，否则 IR/后端
+        # 认不出它是结构体（实测 typedef_chain：pt={3,4} 被当成
+        # int 数组逐元素 store，报「非数组 'pt' 做下标写」）。
+        self.type_aliases = {}
         # 枚举成员名。typedef enum { success, failure } Status; 里
         # success/failure 是 int 常量，使用处不该报 E1。
         # （实测 address_book 的 `== failure` 被误报 8 条。）
@@ -529,7 +534,13 @@ class Parser:
                 or self.peek().value == "*"
                 or self.peek().value in self.CALL_CONV):
             name = self.advance().value
-            ty = Type(base=name)
+            aliased = self.type_aliases.get(name)
+            # 匿名结构体的 typedef（typedef struct {…} Pos;）别名本身就是 tag，
+            # 展开成 base="struct" 会让 codegen 找不到布局。
+            if aliased and aliased.base not in ("struct", "union"):
+                ty = Type(base=aliased.base, ptr=aliased.ptr)
+            else:
+                ty = Type(base=name)
             while self.at("*"):
                 self.advance()
                 ty.ptr += 1
@@ -646,7 +657,10 @@ class Parser:
     def parse_top(self):
         # typedef struct {...} Node, *LinkList;  真实作业的标配
         if self.cur.kind == Tok.KW and self.cur.value == "typedef":
-            return self.parse_typedef()
+            sd = self.parse_typedef()
+            for alias, ty in getattr(sd, "typedefs", ()):
+                self.type_aliases[alias] = ty
+            return sd
 
         # 裸的 enum 定义：enum Color { RED, GREEN };（不带 typedef）。
         # 学生写枚举几乎都这么写。早期这里不认，parse_type 返回 None，
@@ -1256,6 +1270,23 @@ class Parser:
                                 self.advance()
                                 break
                         self.advance()
+                elif self.at("["):
+                    # int (*a)[3] 形参：指向数组的指针。括号后面
+                    # 的 [3] 是行宽，必须保留——丢掉的话 a[i][j]
+                    # 按 4 字节步进，二维行读取错位。
+                    # 早前这里不认 '['，直接抛「期望 ')'」
+                    # （实测 matrix_ptr_param：整个函数声明被丢弃，
+                    # 调用处报「调用了未声明的函数 rowsum」）。
+                    dims = []
+                    while self.at("["):
+                        self.advance()
+                        if self.at_kind(Tok.NUM):
+                            dims.append(int(self.advance().value))
+                        else:
+                            dims.append(None)
+                        if self.at("]"):
+                            self.advance()
+                    self._last_param_dims = dims
                 return (pname, stars)
             self.i = save
         if not self.at_kind(Tok.IDENT):
@@ -1411,6 +1442,19 @@ class Parser:
             self.i = save
             return None
         self.advance()                       # )
+        # int (*row)[2] = m; 指向数组的指针（不是函数指针）。
+        # 括号后面跟的是 [ 而不是 ( —— 把行宽记进 dims，
+        # row[i][j] 才能按 2 个元素一行拍平。
+        if self.at("["):
+            dims = []
+            while self.at("["):
+                self.advance()
+                dims.append(_safe_int(self.advance().value, 10)
+                            if self.at_kind(Tok.NUM) else None)
+                if self.at("]"):
+                    self.advance()
+            return (Type(base=base, ptr=1,
+                         dims=[d for d in dims if d]), name)
         # 参数列表：吃掉匹配的括号
         if not self.at("("):
             self.i = save
@@ -1529,6 +1573,8 @@ class Parser:
             sd = self.parse_typedef()
             # parse_typedef 返回 StructDef（含 typedefs 列表）；
             # 语句层直接返回它，语义层会登记类型名。
+            for alias, ty in getattr(sd, "typedefs", ()):
+                self.type_aliases[alias] = ty
             return sd
 
         # goto 标签：标识符后面紧跟冒号。
@@ -1849,6 +1895,11 @@ class Parser:
             if v.lower().startswith("0x"):
                 return Num(line=t.line, col=t.col,
                            value=_safe_int(v, 16), suffix=t.suffix)
+            if v.lower().startswith("0b"):
+                # 0b1010 二进制字面量（gcc 支持）。不走 base 10，
+                # 否则 _safe_int 吞成 0（实测 printf 打 0 0 0）。
+                return Num(line=t.line, col=t.col,
+                           value=_safe_int(v[2:], 2), suffix=t.suffix)
             if "." in v or "e" in v.lower():
                 try:
                     return Num(line=t.line, col=t.col, value=float(v),

@@ -134,6 +134,21 @@ def tokenize(src: str):
                 while i < n and (src[i].isdigit() or src[i].lower() in "abcdef"):
                     i += 1
                     col += 1
+            elif c == "0" and peek(1) in "bB":
+                # 0b1010 二进制字面量（C23；gcc 支持）。0b 后必须
+                # 至少一位二进制数字，否则是 0 和标识符 b。
+                if i + 2 < n and src[i + 2] in "01":
+                    i += 2
+                    col += 2
+                    while i < n and src[i] in "01":
+                        i += 1
+                        col += 1
+                else:
+                    i += 1
+                    col += 1
+                    while i < n and src[i].isdigit():
+                        i += 1
+                        col += 1
             else:
                 while i < n and src[i].isdigit():
                     i += 1

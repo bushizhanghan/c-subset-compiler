@@ -326,8 +326,13 @@ def collect_structs(prog):
         for d in items:
             if isinstance(d, StructDef):
                 tag = getattr(d, "tag", "") or ""
-                if tag:
-                    lay = layout(d)
+                members = getattr(d, "members", None) or []
+                # 空成员体不能覆盖已有布局：`struct Point {..};` 之后
+                # 再来 `typedef struct Point PointT;`，后者没有成员体，
+                # 会把 Point 的布局冲成空表（实测 typedef_chain 报
+                # 「结构体没有成员 'x'」）。
+                lay = layout(d) if members else structs.get(tag)
+                if tag and lay is not None:
                     structs[tag] = lay
                 # 匿名结构体的 typedef：typedef struct { int r; } Pos;
                 # 没有 tag，成员布局只能挂在别名上。
@@ -336,10 +341,13 @@ def collect_structs(prog):
                 for alias, ty in (getattr(d, "typedefs", None) or []):
                     if getattr(ty, "ptr", 0):
                         continue            # 指针别名不是结构体本身
-                    lay = layout(d)
-                    structs[alias] = lay
+                    alay = layout(d) if members else structs.get(
+                        (getattr(ty, "base", "") or "").replace("struct ", ""))
+                    if alay is None:
+                        continue
+                    structs[alias] = alay
                     if tag:
-                        structs.setdefault("struct " + tag, lay)
+                        structs.setdefault("struct " + tag, alay)
             elif isinstance(d, DeclGroup):
                 walk_decls(d.decls)
 
@@ -385,6 +393,11 @@ def _elem_type_of(ty):
 
 def _is_array(ty):
     if ty is None:
+        return False
+    # int (*row)[2] 是"指向数组的指针"，dims 里存的是它指向的行宽
+    # （见 parser 的 _try_parse_fnptr_decl）。它本身不是数组，
+    # 按数组分配会让 `row = m` 报「不能给数组名赋值」（实测 ptr_columns）。
+    if getattr(ty, "ptr", 0):
         return False
     if getattr(ty, "dims", None):
         return True
@@ -1575,7 +1588,15 @@ class FuncGen:
         if size == 1:
             self.line(f"movzx eax, BYTE PTR [rdx+{off}]")
         elif size == 8 and is_ptr:
+            # 成员是指针（链表 next）：读出来是真地址，临时量必须
+            # 按 64 位存并登记 ptr_names。早期走 store_reg 的 DWORD
+            # 路径，高 32 位一截断就是野指针（实测链表遍历
+            # 0xC0000005）。
             self.line(f"mov rax, QWORD PTR [rdx+{off}]")
+            off_slot = self.slot(ins.dst)
+            self.line(f"mov QWORD PTR [rbp-{off_slot}], rax")
+            self.ptr_names.add(ins.dst)
+            return
         else:
             self.line(f"mov eax, DWORD PTR [rdx+{off}]")
         self.store_reg(ins.dst)

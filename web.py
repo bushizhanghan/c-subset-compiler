@@ -31,6 +31,7 @@ from semantic import analyze, Diag            # noqa: E402
 from preprocess import preprocess             # noqa: E402
 
 MAX_SRC = 200_000          # 200KB，防止误粘贴大文件把内存打满
+CM_DIR = os.path.join(HERE, "cm")   # 编辑器静态资源（CodeMirror）
 
 
 def check_text(raw):
@@ -108,6 +109,69 @@ def get_ir(raw):
         return ir_to_text(prog)
     except Exception as e:
         return "; 无法生成 IR：%s: %s" % (type(e).__name__, e)
+
+
+def get_asm(raw):
+    """csub 生成的 x86-64 汇编（Intel 语法）。"""
+    try:
+        from codegen import compile_source, CodegenError
+    except Exception as e:                      # 打包环境缺依赖时也要能解释
+        return {"ok": False, "asm": "", "funcs": [],
+                "error": "代码生成器不可用：%s" % e}
+    try:
+        asm_text, funcs = compile_source(raw)
+    except CodegenError as e:
+        return {"ok": False, "asm": "", "funcs": [], "error": str(e)}
+    except Exception as e:
+        return {"ok": False, "asm": "", "funcs": [],
+                "error": "%s: %s" % (type(e).__name__, e)}
+    return {"ok": True, "asm": asm_text, "funcs": list(funcs or []),
+            "error": ""}
+
+
+def get_disasm(raw):
+    """汇编成目标文件后反汇编，展示真正执行的机器码。"""
+    import shutil
+    import subprocess
+    import tempfile
+
+    got = get_asm(raw)
+    if not got["ok"]:
+        return {"ok": False, "text": "", "error": got["error"]}
+
+    work = tempfile.mkdtemp(prefix="csubdis_")
+    try:
+        s_path = os.path.join(work, "prog.s")
+        o_path = os.path.join(work, "prog.o")
+        with open(s_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(got["asm"])
+        r = subprocess.run(
+            ["gcc", "-O0", "-c", "-o", o_path, s_path],
+            capture_output=True, timeout=120,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            msg = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+            return {"ok": False, "text": "", "error": msg[-1500:]}
+        r = subprocess.run(
+            ["objdump", "-d", "-Mintel", o_path],
+            capture_output=True, timeout=120,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            msg = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+            return {"ok": False, "text": "",
+                    "error": "objdump 失败：%s" % msg[-800:]}
+        text = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+        # 只保留 .text 段，去掉 objdump 的文件头
+        cut = text.find("Disassembly of section .text:")
+        if cut >= 0:
+            text = text[cut:]
+        return {"ok": True, "text": text.strip("\n"), "error": ""}
+    except FileNotFoundError as e:
+        return {"ok": False, "text": "", "error": "找不到工具：%s" % e}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "text": "", "error": "反汇编超时"}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def run_code(raw, stdin_data, timeout=8):
@@ -207,1055 +271,726 @@ PAGE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>csub · C 代码查错</title>
+<title>csub · C 子集编译器</title>
+<link rel="stylesheet" href="/cm/codemirror.min.css">
+<link rel="stylesheet" href="/cm/dialog.min.css">
 <style>
+/* ── tokens ─────────────────────────────────────────────────────────── */
 :root{
-  /* ── 多色体系 ── */
-  --c-cyan:#22d3ee;   --c-blue:#3b82f6;  --c-violet:#a855f7;
-  --c-pink:#ec4899;   --c-orange:#f97316;--c-emerald:#10b981;
-  --c-amber:#fbbf24;  --c-rose:#f43f5e;
-
-  /* ── 表面 ── */
-  --void:#06070d;
-  --bg:#0a0c14;
-  --surface:#101320;
-  --surface-2:#171a2c;
-  --surface-3:#1f2338;
-
-  --line:rgb(255 255 255 / .07);
-  --line-2:rgb(255 255 255 / .12);
-  --line-3:rgb(255 255 255 / .2);
-
-  --text:#f0f2f8;
-  --text-2:#a8b0c8;
-  --text-3:#6b7490;
-
-  --mono:"Cascadia Code","JetBrains Mono","Fira Code",
-         ui-monospace,Consolas,monospace;
-  --sans:"Inter","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  --bg:#0a0d12; --bg-2:#10141b; --bg-3:#151a22; --bg-4:#1b212b;
+  --line:#212833; --line-2:#2c3542;
+  --text:#e6ebf2; --text-2:#9ba7b7; --text-3:#687384;
+  --blue:#4d8dff; --violet:#8b6cff; --cyan:#3dd6d0;
+  --err:#ff6b6b; --warn:#f2b45c; --ok:#4ade80;
+  --ui:"Inter","Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,
+       "PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:"JetBrains Mono","Cascadia Mono","Cascadia Code",Consolas,
+         "SF Mono",Menlo,monospace;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
 body{
-  background:var(--void);
-  color:var(--text);
-  font:14px/1.6 var(--sans);
-  display:flex;flex-direction:column;
-  overflow:hidden;
-  -webkit-font-smoothing:antialiased;
-}
-
-/* ══════════════════════════════════════════════
-   背景：4 个彩色光斑 + 斜线 + 点阵 + 噪点
-   ══════════════════════════════════════════════ */
-.bg{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
-
-/* 彩色光斑 */
-.orb{
-  position:absolute;border-radius:50%;filter:blur(80px);
-  opacity:.72;mix-blend-mode:screen;
-  animation:drift 28s ease-in-out infinite;
-}
-.orb-1{
-  width:680px;height:680px;left:-40px;top:-160px;
-  background:radial-gradient(circle,
-    rgb(168 85 247 / .55), rgb(168 85 247 / .1) 55%, transparent 72%);
-  animation-delay:0s;
-}
-.orb-2{
-  width:620px;height:620px;right:-30px;top:-100px;
-  background:radial-gradient(circle,
-    rgb(34 211 238 / .5), rgb(34 211 238 / .08) 55%, transparent 72%);
-  animation-delay:-7s;
-}
-.orb-3{
-  width:780px;height:780px;left:26%;bottom:-300px;
-  background:radial-gradient(circle,
-    rgb(236 72 153 / .4), rgb(236 72 153 / .07) 55%, transparent 72%);
-  animation-delay:-14s;
-}
-.orb-4{
-  width:560px;height:560px;right:4%;bottom:-160px;
-  background:radial-gradient(circle,
-    rgb(249 115 22 / .38), rgb(249 115 22 / .06) 55%, transparent 72%);
-  animation-delay:-21s;
-}
-@keyframes drift{
-  0%,100%{transform:translate(0,0) scale(1)}
-  33%{transform:translate(46px,-34px) scale(1.09)}
-  66%{transform:translate(-34px,28px) scale(.94)}
-}
-
-/* 斜线纹理 */
-.bg .stripes{
-  position:absolute;inset:0;
-  background-image:repeating-linear-gradient(
-    -48deg, transparent 0 13px,
-    rgb(168 85 247 / .05) 13px 14px,
-    transparent 14px 27px,
-    rgb(34 211 238 / .045) 27px 28px);
-  mask-image:radial-gradient(ellipse 92% 82% at 50% 42%,
-    #000 20%, transparent 88%);
-}
-/* 点阵 */
-.bg .dots{
-  position:absolute;inset:0;
-  background-image:radial-gradient(
-    rgb(255 255 255 / .11) 1px, transparent 1px);
-  background-size:28px 28px;
-  mask-image:radial-gradient(ellipse 78% 70% at 50% 38%,
-    #000 15%, transparent 84%);
-  opacity:.8;
-}
-/* 细网格 */
-.bg .grid{
-  position:absolute;inset:-40%;
-  background-image:
-    linear-gradient(rgb(168 85 247 / .075) 1px, transparent 1px),
-    linear-gradient(90deg, rgb(34 211 238 / .075) 1px, transparent 1px);
-  background-size:64px 64px;
-  transform:perspective(880px) rotateX(8deg);
-  mask-image:radial-gradient(ellipse 80% 68% at 50% 36%,
-    #000 18%, transparent 84%);
-}
-/* 噪点 */
-.bg .noise{
-  position:absolute;inset:0;opacity:.04;
-  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='150'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='4'/%3E%3C/filter%3E%3Crect width='150' height='150' filter='url(%23n)'/%3E%3C/svg%3E");
-}
-/* 装饰几何：大圆环 */
-.bg .ring{
-  position:absolute;border-radius:50%;
-  border:1px solid rgb(168 85 247 / .13);
-}
-.bg .ring-1{width:540px;height:540px;left:-180px;bottom:-180px}
-.bg .ring-2{width:340px;height:340px;left:-80px;bottom:-80px;
-            border-color:rgb(34 211 238 / .1)}
-/* 装饰：大号水印符号 */
-.bg .glyph-watermark{
-  position:absolute;right:-3%;top:16%;
-  font:900 400px/1 var(--mono);
-  color:transparent;
-  -webkit-text-stroke:1px rgb(255 255 255 / .035);
-  letter-spacing:-.06em;
-  user-select:none;
-  transform:rotate(-8deg);
-}
-/* 光标光晕 */
-.cursor-light{
-  position:absolute;width:560px;height:560px;border-radius:50%;
-  pointer-events:none;opacity:0;transition:opacity .5s;
-  background:radial-gradient(circle,
-    rgb(139 92 246 / .1), rgb(34 211 238 / .05) 45%, transparent 68%);
-  transform:translate(-50%,-50%);
-}
-body.has-cursor .cursor-light{opacity:1}
-
-/* ══════════════════════════════════════════════
-   顶栏
-   ══════════════════════════════════════════════ */
-header{
-  position:relative;z-index:10;flex-shrink:0;
-  height:64px;display:flex;align-items:center;gap:16px;
-  padding:0 22px;
-  background:linear-gradient(180deg,
-    rgb(16 19 32 / .88), rgb(16 19 32 / .4));
-  backdrop-filter:blur(22px) saturate(170%);
-  -webkit-backdrop-filter:blur(22px) saturate(170%);
-  border-bottom:1px solid var(--line-2);
-}
-/* 顶栏底部多彩渐变线 */
-header::after{
-  content:"";position:absolute;left:0;right:0;bottom:-1px;height:1.5px;
-  background:linear-gradient(90deg,
-    transparent 0%,
-    rgb(168 85 247 / .9) 18%,
-    rgb(59 130 246 / .9) 36%,
-    rgb(34 211 238 / .9) 54%,
-    rgb(16 185 129 / .7) 72%,
-    rgb(251 191 36 / .5) 88%,
-    transparent 100%);
-  opacity:.85;
-  filter:blur(.3px);
-}
-
-.brand{display:flex;align-items:center;gap:12px;flex-shrink:0}
-/* 多色渐变标记 */
-.mark{
-  position:relative;width:36px;height:36px;flex-shrink:0;
-  border-radius:11px;
+  color:var(--text);font:13px/1.5 var(--ui);
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  display:grid;grid-template-rows:52px minmax(0,1fr) 28px;
+  height:100vh;overflow:hidden;
   background:
-    conic-gradient(from 200deg at 50% 50%,
-      #a855f7, #3b82f6, #22d3ee, #10b981, #fbbf24, #f43f5e, #a855f7);
-  display:grid;place-items:center;
-  box-shadow:
-    0 0 0 1px rgb(255 255 255 / .28) inset,
-    0 4px 24px rgb(168 85 247 / .45),
-    0 0 54px rgb(34 211 238 / .28);
-  animation:spin-hue 9s linear infinite;
+    radial-gradient(900px 420px at 12% -8%, rgba(77,141,255,.20), transparent 64%),
+    radial-gradient(760px 360px at 88% -12%, rgba(139,108,255,.17), transparent 62%),
+    var(--bg);
 }
-@keyframes spin-hue{
-  to{filter:hue-rotate(360deg)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+svg{display:block}
+/* ── 背景层：鼠标聚光 / 光晕 / 网格 / 噪点 ──────────────────────────── */
+.bg{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.orb{position:absolute;border-radius:50%;filter:blur(90px);will-change:transform}
+.orb-1{width:520px;height:520px;left:-120px;top:-170px;
+  background:radial-gradient(circle,rgba(52,116,255,.95),rgba(46,110,255,0) 70%);animation:drift1 26s ease-in-out infinite}
+.orb-2{width:460px;height:460px;right:-140px;top:-130px;
+  background:radial-gradient(circle,rgba(134,96,255,.9),rgba(126,90,255,0) 70%);animation:drift2 32s ease-in-out infinite}
+.orb-3{width:640px;height:640px;left:16%;bottom:-340px;
+  background:radial-gradient(circle,rgba(26,196,220,.68),rgba(24,190,214,0) 72%);animation:drift3 38s ease-in-out infinite}
+.orb-4{width:380px;height:380px;right:4%;bottom:-200px;
+  background:radial-gradient(circle,rgba(255,102,168,.55),rgba(255,96,162,0) 72%);
+  animation:drift2 44s ease-in-out infinite reverse}
+.grid{position:absolute;inset:-2px;
+  background-image:
+    linear-gradient(rgba(130,165,235,.055) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(130,165,235,.055) 1px,transparent 1px);
+  background-size:46px 46px;
+  background-position:calc(var(--mx,0px) * .012) calc(var(--my,0px) * .012);
+  -webkit-mask-image:radial-gradient(1200px 720px at 50% 0%,#000 18%,transparent 78%);
+  mask-image:radial-gradient(1200px 720px at 50% 0%,#000 18%,transparent 78%);
 }
-.mark::before{
-  content:"";position:absolute;inset:2px;
-  border-radius:9px;
-  background:linear-gradient(160deg,#12141f,#0a0c14);
+.noise{position:absolute;inset:0;opacity:.03;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2'/></filter><rect width='120' height='120' filter='url(%23n)'/></svg>")}
+.watermark{position:absolute;right:24px;bottom:-52px;font:800 200px/1 var(--mono);
+  color:rgba(150,180,255,.05);letter-spacing:-10px;user-select:none}
+.cursor-light,.cursor-core{
+  position:fixed;left:0;top:0;border-radius:50%;pointer-events:none;z-index:6;
+  opacity:0;transition:opacity .35s ease;will-change:transform;
 }
-.mark span{
-  position:relative;z-index:1;
-  font:800 14px/1 var(--mono);
-  letter-spacing:-.05em;
-  background:linear-gradient(120deg,#67e8f9,#c084fc,#f472b6);
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-}
-
-.title-wrap{display:flex;flex-direction:column;gap:2px;line-height:1.15}
-.title{
-  font-size:16px;font-weight:750;letter-spacing:-.02em;
-  background:linear-gradient(100deg,
-    #c084fc 0%, #818cf8 22%, #22d3ee 46%,
-    #34d399 68%, #fbbf24 88%, #c084fc 100%);
-  background-size:260% 100%;
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-  animation:flow 8s linear infinite;
-}
-@keyframes flow{
-  to{background-position:260% 0}
-}
-.subtitle{
-  font:10.5px/1 var(--mono);color:var(--text-3);
-  letter-spacing:.14em;text-transform:uppercase;
-}
-.spacer{flex:1}
-
-/* 按钮 */
-.btn{
-  position:relative;display:inline-flex;align-items:center;gap:7px;
-  height:35px;padding:0 15px;
-  background:rgb(255 255 255 / .045);
-  color:var(--text-2);
-  border:1px solid var(--line-2);
-  border-radius:9px;
-  font:550 12.5px/1 var(--sans);
-  cursor:pointer;white-space:nowrap;overflow:hidden;
-  transition:color .16s,border-color .16s,transform .1s,
-             box-shadow .2s;
-}
-/* hover 时的彩色渐变扫光 */
-.btn::after{
-  content:"";position:absolute;inset:0;z-index:-1;
-  background:linear-gradient(100deg,
-    rgb(168 85 247 / .2), rgb(34 211 238 / .2), rgb(236 72 153 / .18));
-  opacity:0;transition:opacity .2s;
-}
-.btn:hover{
-  color:#fff;border-color:rgb(168 85 247 / .45);
-  box-shadow:0 0 22px rgb(168 85 247 / .22);
-}
-.btn:hover::after{opacity:1}
-.btn:active{transform:translateY(1px)}
-.btn:focus-visible{outline:2px solid var(--c-cyan);outline-offset:2px}
-.btn svg{
-  width:14px;height:14px;flex-shrink:0;
-  stroke:currentColor;fill:none;stroke-width:1.9;
-  stroke-linecap:round;stroke-linejoin:round;
-}
-/* 主按钮：多色渐变 + 发光 */
-.btn.primary{
-  background:linear-gradient(100deg,
-    #7c3aed 0%, #2563eb 34%, #0891b2 62%, #0d9488 100%);
-  background-size:200% 100%;
-  color:#fff;border-color:rgb(255 255 255 / .3);
-  font-weight:700;
-  box-shadow:
-    0 1px 0 rgb(255 255 255 / .3) inset,
-    0 4px 22px rgb(124 58 237 / .45),
-    0 0 42px rgb(37 99 235 / .22);
-  animation:flow 6s linear infinite;
-}
-.btn.primary:hover{
-  box-shadow:
-    0 1px 0 rgb(255 255 255 / .38) inset,
-    0 6px 30px rgb(124 58 237 / .6),
-    0 0 62px rgb(37 99 235 / .35);
-}
-.btn kbd{
-  font:700 10.5px/1 var(--mono);
-  padding:3px 5px;border-radius:5px;
-  background:rgb(0 0 0 / .26);
-  border:1px solid rgb(255 255 255 / .16);
-  color:#fff;opacity:.92;
-}
-
-/* ══════════════════════════════════════════════
-   主区
-   ══════════════════════════════════════════════ */
-main{
-  position:relative;z-index:5;flex:1;
-  display:grid;grid-template-columns:1fr 1fr;
-  min-height:0;padding:14px;gap:14px;
-}
-.pane{
-  position:relative;display:flex;flex-direction:column;
-  min-width:0;min-height:0;
-  background:linear-gradient(165deg,
-    rgb(24 27 45 / .58), rgb(13 15 26 / .72));
-  border-radius:17px;
-  overflow:hidden;
-  backdrop-filter:blur(16px) saturate(140%);
-  -webkit-backdrop-filter:blur(16px) saturate(140%);
-  box-shadow:
-    0 24px 60px rgb(0 0 0 / .55),
-    0 0 0 1px rgb(255 255 255 / .05);
-}
-/* 渐变描边（用 mask 挖空实现） */
-.pane::before{
-  content:"";position:absolute;inset:0;border-radius:17px;
-  padding:1px;
-  background:linear-gradient(150deg,
-    rgb(168 85 247 / .5) 0%,
-    rgb(59 130 246 / .3) 28%,
-    rgb(34 211 238 / .22) 55%,
-    rgb(236 72 153 / .3) 100%);
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite:xor;
-  mask-composite:exclude;
-  pointer-events:none;z-index:3;
-}
-/* 面板内装饰光斑：让面板内部也有色彩 */
-.pane::after{
-  content:"";position:absolute;width:320px;height:320px;
-  left:-100px;top:-100px;border-radius:50%;
-  background:radial-gradient(circle,
-    rgb(168 85 247 / .22), transparent 68%);
-  pointer-events:none;z-index:1;
-  filter:blur(20px);
-}
-.pane:nth-child(2)::after{
-  background:radial-gradient(circle,
-    rgb(34 211 238 / .2), transparent 68%);
-}
-/* 右下角补一个，形成对角张力 */
-.pane > .corner{
-  position:absolute;width:280px;height:280px;
-  right:-90px;bottom:-90px;border-radius:50%;
-  pointer-events:none;z-index:1;filter:blur(24px);
-  background:radial-gradient(circle,
-    rgb(236 72 153 / .16), transparent 68%);
-}
-.pane:nth-child(2) > .corner{
-  background:radial-gradient(circle,
-    rgb(59 130 246 / .16), transparent 68%);
-}
-
-.pane-head{
-  position:relative;z-index:4;flex-shrink:0;height:44px;
-  display:flex;align-items:center;gap:10px;
-  padding:0 16px;
+.cursor-light{width:760px;height:760px;margin:-380px 0 0 -380px;
+  filter:blur(42px);
+  background:radial-gradient(circle,rgba(118,168,255,.22),rgba(122,122,255,.10) 46%,rgba(20,40,90,0) 72%)}
+.cursor-core{display:none}
+body.has-cursor .cursor-light{opacity:1}
+@keyframes drift1{0%,100%{transform:translate3d(0,0,0)}50%{transform:translate3d(60px,40px,0)}}
+@keyframes drift2{0%,100%{transform:translate3d(0,0,0)}50%{transform:translate3d(-50px,60px,0)}}
+@keyframes drift3{0%,100%{transform:translate3d(0,0,0)}50%{transform:translate3d(40px,-52px,0)}}
+@keyframes corePulse{0%{filter:brightness(1)}28%{filter:brightness(2.4)}100%{filter:brightness(1)}}
+/* ── top bar ────────────────────────────────────────────────────────── */
+.topbar{
+  position:relative;display:flex;align-items:center;gap:12px;padding:0 14px;z-index:3;
+  background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.012)),rgba(10,13,18,.7);
+  backdrop-filter:blur(16px) saturate(120%);-webkit-backdrop-filter:blur(16px) saturate(120%);
   border-bottom:1px solid var(--line);
-  background:rgb(10 12 20 / .5);
-  user-select:none;
 }
-/* 头部指示灯：渐变 */
-.lamp{
-  width:8px;height:8px;border-radius:50%;flex-shrink:0;
-  background:var(--text-3);transition:.25s;
+.topbar::after{
+  content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(77,141,255,.65),rgba(139,108,255,.55),transparent);
+  opacity:.55;pointer-events:none;
 }
-.lamp.on{
-  background:linear-gradient(135deg,#22d3ee,#3b82f6);
-  box-shadow:0 0 12px rgb(34 211 238 / .8);
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.logo{
+  width:27px;height:27px;border-radius:8px;flex:0 0 27px;display:grid;place-items:center;
+  background:linear-gradient(145deg,#5a94ff,#7b5cff 70%);
+  color:#fff;font:700 10px var(--mono);letter-spacing:-.5px;
+  box-shadow:0 0 0 1px rgba(255,255,255,.12) inset,0 4px 14px rgba(77,141,255,.35);
 }
-.lamp.err{
-  background:linear-gradient(135deg,#f43f5e,#ec4899);
-  box-shadow:0 0 12px rgb(244 63 94 / .8);
-  animation:pulse 1.6s ease-in-out infinite;
+.brand b{font:600 14.5px/1 var(--ui);letter-spacing:.2px}
+.ver{
+  font:500 10px var(--mono);color:#9fb2cc;
+  border:1px solid rgba(120,150,200,.28);border-radius:4px;padding:2px 5px;
+  background:rgba(90,130,220,.10);
 }
-@keyframes pulse{
-  0%,100%{opacity:1;transform:scale(1)}
-  50%{opacity:.55;transform:scale(.82)}
+.tag{color:var(--text-3);font-size:12px;padding-left:11px;margin-left:2px;
+  border-left:1px solid var(--line)}
+.grow{flex:1}
+.actions{display:flex;align-items:center;gap:6px}
+.vdiv{width:1px;height:18px;background:var(--line);margin:0 4px}
+.btn{
+  display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px;
+  border:1px solid var(--line-2);border-radius:6px;
+  background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.015)),var(--bg-3);
+  color:var(--text-2);font:500 12.5px var(--ui);
+  transition:background .12s,border-color .12s,color .12s,box-shadow .12s;
 }
-.pane-head .name{
-  font:650 12.5px/1 var(--sans);color:var(--text-2);
-  letter-spacing:.02em;
+.btn svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;
+  stroke-linecap:round;stroke-linejoin:round}
+.btn:hover{color:var(--text);border-color:#3d475a;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+.btn:active{transform:translateY(.5px)}
+.btn:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--text-3)}
+.btn.ghost:hover{background:rgba(255,255,255,.05);color:var(--text)}
+.btn.primary{
+  background:linear-gradient(160deg,#5a94ff,#7b5cff);border-color:transparent;
+  color:#07111f;font-weight:700;box-shadow:0 3px 16px rgba(90,130,255,.32);
 }
-.pane-head .meta{
-  margin-left:auto;display:flex;align-items:center;gap:9px;
-  font:11.5px/1 var(--mono);color:var(--text-3);
+.btn.primary:hover{filter:brightness(1.06);box-shadow:0 4px 20px rgba(110,140,255,.42)}
+.btn kbd{font:700 9.5px var(--mono);padding:2px 4px;border-radius:3px;
+  background:rgba(5,20,40,.20);opacity:.85}
+/* ── workbench ──────────────────────────────────────────────────────── */
+header,main,footer{position:relative;z-index:2}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  min-height:0;background:transparent;gap:1px}
+.pane + .pane{border-left:1px solid var(--line)}
+.pane{display:flex;flex-direction:column;min-width:0;min-height:0;
+  background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0) 140px),rgba(12,15,21,.5);
+  backdrop-filter:blur(18px) saturate(115%);-webkit-backdrop-filter:blur(18px) saturate(115%)}
+.pane-head{
+  height:36px;flex:0 0 36px;display:flex;align-items:center;gap:9px;
+  padding:0 12px;border-bottom:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(255,255,255,.025),transparent);
 }
-.pane-head .meta .sep{color:var(--line-3)}
-
-/* ══════════════════════════════════════════════
-   编辑器
-   ══════════════════════════════════════════════ */
-.editor{position:relative;z-index:2;flex:1;display:flex;min-height:0}
-
-.gutter{
-  flex-shrink:0;width:60px;padding:16px 0;
-  /* overflow 必须是可编程滚动的状态：hidden 时 JS 赋
-     scrollTop 静默失败，行号不跟随代码滚动（实测）。
-     auto + 隐藏滚动条 = 能编程滚动又看不见滚动条。 */
-  overflow:auto;user-select:none;
-  scrollbar-width:none;-ms-overflow-style:none;
-  font:12.5px/1.78 var(--mono);text-align:right;
-  color:#78829c;
-  background:linear-gradient(180deg,
-    rgb(10 12 20 / .55), rgb(10 12 20 / .35));
-  border-right:1px solid var(--line);
+.file{display:flex;align-items:center;gap:7px;font:500 12.5px var(--mono);color:var(--text-2)}
+.file .dot{width:6px;height:6px;border-radius:50%;background:var(--blue);
+  box-shadow:0 0 8px rgba(77,141,255,.8)}
+.head-right{margin-left:auto;display:flex;align-items:center;gap:8px;
+  font:400 11.5px var(--mono);color:var(--text-3)}
+.head-right .lang{color:#9fc0ff}
+.head-right .sep{color:#39414d}
+/* ── editor (CodeMirror) ─────────────────────────────────────────────── */
+.editor{position:relative;flex:1;display:flex;min-height:0;background:rgba(0,0,0,.18)}
+.cmhost{position:relative;flex:1;min-width:0;overflow:hidden}
+.cm-ph{position:absolute;left:58px;top:11px;pointer-events:none;z-index:1;
+  font:400 13px/22px var(--mono);color:#5a6473;white-space:pre-line}
+.cm-ph.off{display:none}
+.CodeMirror{height:100%;background:transparent;color:var(--text);
+  font:400 13px/22px var(--mono);padding:10px 0 30px}
+.CodeMirror-scroll{min-width:100%}
+.CodeMirror-gutters{background:transparent;border-right:0;padding-right:4px}
+.CodeMirror-linenumber{color:#485263;font-size:12px;padding:0 9px 0 6px}
+.CodeMirror-activeline-gutter .CodeMirror-linenumber{color:#cfd9e6}
+.CodeMirror-gutter.marks{width:12px}
+.CodeMirror-gutter-wrapper .gm{width:5px;height:5px;border-radius:50%;margin:8px 0 0 4px}
+.CodeMirror-gutter-wrapper .gm.err{background:var(--err);box-shadow:0 0 7px rgba(255,107,107,.75)}
+.CodeMirror-gutter-wrapper .gm.warn{background:var(--warn);box-shadow:0 0 7px rgba(242,180,92,.6)}
+.cm-s-csub .CodeMirror-cursor{border-left:2px solid #8ab6ff}
+.cm-s-csub .CodeMirror-selected{background:rgba(77,141,255,.24)}
+.cm-s-csub.CodeMirror-focused .CodeMirror-selected{background:rgba(77,141,255,.30)}
+.cm-s-csub .CodeMirror-activeline-background{
+  background:linear-gradient(90deg,rgba(77,141,255,.10),rgba(77,141,255,.02))}
+.cm-s-csub .CodeMirror-matchingbracket{color:#9ecb7a!important;border-bottom:1px solid #9ecb7a}
+.cm-s-csub .cm-keyword{color:#c792ea}
+.cm-s-csub .cm-type,.cm-s-csub .cm-builtin,.cm-s-csub .cm-variable-3{color:#56b6c2}
+.cm-s-csub .cm-number{color:#d8a06a}
+.cm-s-csub .cm-string,.cm-s-csub .cm-string-2{color:#9ecb7a}
+.cm-s-csub .cm-comment{color:#5c6673;font-style:italic}
+.cm-s-csub .cm-def,.cm-s-csub .cm-variable-2{color:#61afef}
+.cm-s-csub .cm-operator{color:#8b98ab}
+.cm-s-csub .cm-meta,.cm-s-csub .cm-preprocessor{color:#d9a0a0}
+.cm-s-csub .cm-variable{color:#dfe6f0}
+.cm-s-csub .cm-bracket{color:#7f8ea3}
+.CodeMirror-dialog{background:#10151d;border-top:1px solid var(--line);padding:7px 10px;
+  font:12px var(--mono);color:var(--text-2);display:flex;align-items:center;gap:8px}
+.CodeMirror-dialog input{background:rgba(255,255,255,.05);border:1px solid var(--line-2);
+  border-radius:5px;color:var(--text);font:12px var(--mono);padding:4px 7px;outline:0;flex:1}
+.CodeMirror-dialog button{background:transparent;border:1px solid var(--line-2);border-radius:5px;
+  color:var(--text-3);font:11px var(--ui);padding:3px 8px;cursor:pointer}
+.CodeMirror-search-hint{color:var(--text-3);font-size:11px}
+.view::-webkit-scrollbar,#run-stdin::-webkit-scrollbar,
+.CodeMirror-vscrollbar::-webkit-scrollbar,.CodeMirror-hscrollbar::-webkit-scrollbar{
+  width:11px;height:11px}
+.view::-webkit-scrollbar-thumb,#run-stdin::-webkit-scrollbar-thumb,
+.CodeMirror-vscrollbar::-webkit-scrollbar-thumb,
+.CodeMirror-hscrollbar::-webkit-scrollbar-thumb{background:#2b343f;border-radius:6px;
+  border:3px solid transparent;background-clip:content-box}
+.view::-webkit-scrollbar-thumb:hover,#run-stdin::-webkit-scrollbar-thumb:hover,
+.CodeMirror-vscrollbar::-webkit-scrollbar-thumb:hover,
+.CodeMirror-hscrollbar::-webkit-scrollbar-thumb:hover{background:#3a4552;background-clip:content-box}
+.view::-webkit-scrollbar-track,.CodeMirror-vscrollbar::-webkit-scrollbar-track{background:transparent}
+/* ── inspector ──────────────────────────────────────────────────────── */
+.tabs{
+  height:37px;flex:0 0 37px;display:flex;align-items:stretch;gap:1px;
+  padding:0 8px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;
+  background:linear-gradient(180deg,rgba(255,255,255,.025),transparent);
 }
-.gutter::-webkit-scrollbar{display:none}
-.gutter .gl{
-  padding-right:12px;border-right:2px solid transparent;
-  transition:.14s;
+.tabs::-webkit-scrollbar{display:none}
+.tab{
+  position:relative;display:inline-flex;align-items:center;gap:7px;padding:0 11px;
+  color:var(--text-3);font:500 12.5px var(--ui);white-space:nowrap;
 }
-.gutter .gl.warn{
-  color:var(--c-amber);font-weight:700;
-  border-right-color:var(--c-amber);
-  background:linear-gradient(90deg,
-    transparent, rgb(251 191 36 / .14));
+.tab:hover{color:var(--text-2)}
+.tab.on{color:var(--text);font-weight:600}
+.tab.on::after{
+  content:"";position:absolute;left:8px;right:8px;bottom:-1px;height:2px;border-radius:2px 2px 0 0;
+  background:linear-gradient(90deg,var(--blue),var(--violet));
+  box-shadow:0 0 12px rgba(100,140,255,.55);
 }
-.gutter .gl.err{
-  color:var(--c-rose);font-weight:800;
-  border-right-color:var(--c-rose);
-  background:linear-gradient(90deg,
-    transparent, rgb(244 63 94 / .17));
+.tab:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
+.tab .cnt{min-width:17px;height:16px;padding:0 5px;border-radius:9px;
+  background:var(--bg-4);color:var(--text-2);font:600 10px/16px var(--mono);text-align:center}
+.tab .cnt.err{background:rgba(255,107,107,.15);color:#ff9c9c}
+.tab .cnt:empty{display:none}
+.chev{display:inline-flex;align-items:center;color:#3c4654;font-size:13px;padding:0 1px}
+.tabsep{width:1px;align-self:center;height:14px;background:var(--line-2);margin:0 5px}
+.views{flex:1;min-height:0;position:relative}
+.view{display:none;height:100%;overflow-y:auto;padding:14px}
+body[data-view="diag"] #out{display:block}
+body[data-view="run"] #runview{display:flex;flex-direction:column;gap:10px;padding:12px;overflow:hidden}
+body[data-view="ir"] #irview{display:flex;flex-direction:column;padding:0;overflow:hidden}
+body[data-view="asm"] #asmview{display:flex;flex-direction:column;padding:0;overflow:hidden}
+body[data-view="disasm"] #disview{display:flex;flex-direction:column;padding:0;overflow:hidden}
+/* code panes shared */
+.pane-tool{
+  display:flex;align-items:center;gap:8px;padding:8px 12px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.015);flex:0 0 auto;
 }
-
-.code-wrap{flex:1;position:relative;min-width:0;overflow:hidden}
-.code-wrap .hl{
-  position:absolute;inset:0;padding:16px 18px;
-  font:12.5px/1.78 var(--mono);tab-size:4;
-  /* overflow 必须是可编程滚动的状态：hidden 时 JS 赋
-     scrollLeft/scrollTop 静默失败，代码滚动后高亮层不跟随，
-     文字整体偏掉（实测竖杠对不上）。
-     auto + 隐藏滚动条 = 能编程滚动又看不见滚动条。 */
-  /* 折行规则必须和 #code 逐字节一致（pre-wrap + break-all），
-     否则两层在不同列折行，文字逐行错开、光标偏离。
-     曾经这里用 white-space:pre（不折行）配 wrap="off" 的
-     textarea，结果点击定位失效——光标只能落到行首。 */
-  white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;
-  overflow:auto;pointer-events:none;
-  color:var(--text);
-  scrollbar-width:none;-ms-overflow-style:none;
-}
-.code-wrap .hl::-webkit-scrollbar{display:none}
-/* 语法配色：更鲜艳 */
-.code-wrap .hl .c{color:#6b7a99;font-style:italic}
-.code-wrap .hl .s{color:#7ee787}
-.code-wrap .hl .p{color:#d2a8ff;font-weight:600}
-.code-wrap .hl .k{color:#79c0ff;font-weight:600}
-.code-wrap .hl .n{color:#ffa657}
-.code-wrap .hl .f{color:#d2a8ff}
-.code-wrap .hl .t{color:#56d4dd;font-weight:500}
-
-/* 代码编辑区专用：文字透明（底下有语法高亮层）。
-   必须限定 #code——通用 textarea 选择器会命中 stdin 输入框，
-   -webkit-text-fill-color 优先级高于 color，导致输入的文字
-   全透明看不见（实测踩坑）。
-
-   折行策略必须和 .hl 层**逐字节一致**：
-   white-space:pre-wrap + word-break:break-all + overflow-wrap:anywhere。
-   曾经试过 wrap="off"（不折行横向滚动），但 textarea 的
-   wrap=off 会让浏览器自带的"点击定位光标"失效——点单词中间
-   光标只会落到行首（实测）。所以改回软换行，两层用同一套
-   断行规则，折行点就一致，光标不会偏。 */
-#code{
-  position:relative;z-index:1;width:100%;height:100%;
-  padding:16px 18px;
-  background:transparent;color:transparent;
-  border:0;outline:0;resize:none;
-  font:12.5px/1.78 var(--mono);tab-size:4;
-  white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;
-  overflow:auto;
-  caret-color:var(--c-cyan);
-  -webkit-text-fill-color:transparent;
-  scrollbar-width:thin;
-}
-#code::placeholder{
-  color:#5d6680;line-height:2.1;
-  -webkit-text-fill-color:#5d6680;
-}
-#code::selection{
-  background:rgb(168 85 247 / .32);
-  -webkit-text-fill-color:transparent;
-}
-/* stdin 输入框：正常显示文字 */
-#run-stdin{
-  color:var(--text);
-  -webkit-text-fill-color:var(--text);
-  caret-color:var(--c-cyan);
-}
-#run-stdin::selection{
-  background:rgb(168 85 247 / .32);
-  -webkit-text-fill-color:var(--text);
-}
-
-/* 滚动条 */
-#code::-webkit-scrollbar,#run-stdin::-webkit-scrollbar,
-#out::-webkit-scrollbar,
-#irpane::-webkit-scrollbar{width:10px;height:10px}
-#code::-webkit-scrollbar-track,#run-stdin::-webkit-scrollbar-track,
-#out::-webkit-scrollbar-track,
-#irpane::-webkit-scrollbar-track{background:transparent}
-#code::-webkit-scrollbar-thumb,#run-stdin::-webkit-scrollbar-thumb,
-#out::-webkit-scrollbar-thumb,
-#irpane::-webkit-scrollbar-thumb{
-  background:linear-gradient(180deg,#a855f7,#22d3ee);
-  border-radius:10px;border:3px solid transparent;
-  background-clip:padding-box;opacity:.5;
-}
-
-/* ══════════════════════════════════════════════
-   诊断流
-   ══════════════════════════════════════════════ */
-#out{flex:1;overflow-y:auto;padding:16px;scroll-behavior:smooth}
-
-/* 空状态 */
-.empty{
-  height:100%;display:flex;flex-direction:column;
-  align-items:center;justify-content:center;gap:18px;
-  text-align:center;padding:24px;
-}
-.empty .glyph{
-  position:relative;width:84px;height:84px;border-radius:24px;
-  display:grid;place-items:center;
-  background:linear-gradient(150deg,
-    rgb(168 85 247 / .16), rgb(34 211 238 / .1) 55%,
-    rgb(236 72 153 / .12));
-  box-shadow:
-    0 0 0 1px rgb(168 85 247 / .3) inset,
-    0 0 50px rgb(168 85 247 / .18),
-    0 0 80px rgb(34 211 238 / .08);
-}
-.empty .glyph::after{
-  content:"";position:absolute;inset:-7px;border-radius:30px;
-  border:1px dashed rgb(168 85 247 / .2);
-  animation:spin 22s linear infinite;
-}
-@keyframes spin{to{transform:rotate(360deg)}}
-.empty .glyph svg{
-  width:36px;height:36px;
-  stroke:url(#emptyGrad);fill:none;stroke-width:1.6;
-  stroke-linecap:round;stroke-linejoin:round;
-}
-.empty h3{
-  font-size:15px;font-weight:700;
-  background:linear-gradient(100deg,#c084fc,#67e8f9);
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-}
-.empty p{font-size:12.5px;line-height:1.9;color:var(--text-3);max-width:290px}
-.empty kbd{
-  font:700 11px/1 var(--mono);padding:3px 6px;border-radius:5px;
-  background:rgb(168 85 247 / .16);
-  border:1px solid rgb(168 85 247 / .3);
-  color:#e9d5ff;
-}
-/* 能力卡：三种颜色 */
-.empty .caps{
-  display:flex;flex-direction:column;gap:8px;
-  margin-top:6px;width:100%;max-width:330px;
-}
-.empty .cap{
-  display:flex;align-items:center;gap:10px;
-  padding:9px 13px;border-radius:10px;
-  font-size:11.5px;line-height:1.5;text-align:left;
-  color:var(--text-2);
-  border:1px solid;
-  transition:.2s;
-}
-.empty .cap:hover{transform:translateX(3px)}
-.cap-1{
-  background:linear-gradient(100deg,
-    rgb(244 63 94 / .1), rgb(236 72 153 / .04));
-  border-color:rgb(244 63 94 / .25);
-}
-.cap-2{
-  background:linear-gradient(100deg,
-    rgb(251 191 36 / .1), rgb(249 115 22 / .04));
-  border-color:rgb(251 191 36 / .25);
-}
-.cap-3{
-  background:linear-gradient(100deg,
-    rgb(107 116 144 / .1), rgb(107 116 144 / .02));
-  border-color:rgb(107 116 144 / .22);
-  opacity:.72;
-}
-.cap .dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
-.cap-1 .dot{background:var(--c-rose);box-shadow:0 0 9px var(--c-rose)}
-.cap-2 .dot{background:var(--c-amber);box-shadow:0 0 9px var(--c-amber)}
-.cap-3 .dot{background:var(--text-3)}
-.cap-3 b{color:#fb7185;font-weight:700}
-
-/* 时间轴 */
-#out .flow{position:relative;padding-left:18px}
-#out .flow::before{
-  content:"";position:absolute;left:5px;top:8px;bottom:8px;width:2px;
-  border-radius:2px;
-  background:linear-gradient(180deg,
-    rgb(168 85 247 / .5), rgb(59 130 246 / .4) 35%,
-    rgb(34 211 238 / .35) 65%, rgb(236 72 153 / .4));
-  opacity:.55;
-}
-#out .flow .diag::before{
-  content:"";position:absolute;left:-16px;top:20px;
-  width:7px;height:7px;border-radius:50%;
-  background:var(--text-3);
-  box-shadow:0 0 0 3px rgb(10 12 20);
-}
-#out .flow .diag.err::before{
-  background:linear-gradient(135deg,#f43f5e,#ec4899);
-  box-shadow:0 0 0 3px rgb(10 12 20), 0 0 14px rgb(244 63 94 / .9);
-}
-#out .flow .diag.warn::before{
-  background:linear-gradient(135deg,#fbbf24,#f97316);
-  box-shadow:0 0 0 3px rgb(10 12 20), 0 0 14px rgb(251 191 36 / .9);
-}
-
-/* 摘要卡 */
-.summary{
-  position:relative;display:flex;align-items:center;gap:13px;
-  padding:15px 17px;margin-bottom:15px;margin-left:-8px;
-  border-radius:14px;overflow:hidden;
-  border:1px solid;
-  animation:pop .32s cubic-bezier(.2,.9,.3,1.2) both;
-}
-.summary::before{
-  content:"";position:absolute;inset:0;z-index:0;
-  opacity:.85;
-}
-.summary.bad{
-  border-color:rgb(244 63 94 / .38);
-  box-shadow:0 0 40px rgb(244 63 94 / .1) inset;
-}
-.summary.bad::before{
-  background:linear-gradient(100deg,
-    rgb(244 63 94 / .16), rgb(236 72 153 / .07) 45%,
-    rgb(168 85 247 / .05));
-}
-.summary.good{
-  border-color:rgb(16 185 129 / .38);
-  box-shadow:0 0 40px rgb(16 185 129 / .1) inset;
-}
-.summary.good::before{
-  background:linear-gradient(100deg,
-    rgb(16 185 129 / .16), rgb(34 211 238 / .07) 45%,
-    rgb(59 130 246 / .05));
-}
-.summary > *{position:relative;z-index:1}
-.summary .icon{
-  width:38px;height:38px;border-radius:11px;flex-shrink:0;
-  display:grid;place-items:center;
-}
-.summary.bad .icon{
-  background:linear-gradient(140deg,
-    rgb(244 63 94 / .3), rgb(236 72 153 / .15));
-  box-shadow:0 0 20px rgb(244 63 94 / .3);
-}
-.summary.good .icon{
-  background:linear-gradient(140deg,
-    rgb(16 185 129 / .3), rgb(34 211 238 / .15));
-  box-shadow:0 0 20px rgb(16 185 129 / .3);
-}
-.summary .icon svg{
-  width:18px;height:18px;fill:none;stroke-width:2.4;
-  stroke-linecap:round;stroke-linejoin:round;
-}
-.summary.bad .icon svg{stroke:#fda4af}
-.summary.good .icon svg{stroke:#6ee7b7}
-.summary .text{display:flex;flex-direction:column;gap:3px}
-.summary .big{
-  font-size:15px;font-weight:750;letter-spacing:-.01em;
-  text-shadow:0 1px 12px rgb(0 0 0 / .6);
-}
-.summary.bad .big{color:#fecdd3}
-.summary.good .big{color:#a7f3d0}
-.summary .small{font-size:12px;color:var(--text-2);font-weight:450}
-.summary .chips{margin-left:auto;display:flex;gap:8px}
 .chip{
-  display:inline-flex;align-items:center;gap:6px;
-  padding:6px 11px;border-radius:8px;
-  font:700 11.5px/1 var(--mono);
-  border:1px solid;backdrop-filter:blur(8px);
+  display:inline-flex;align-items:center;height:21px;padding:0 8px;border-radius:5px;
+  font:600 10.5px var(--mono);letter-spacing:.2px;
+  border:1px solid rgba(120,150,200,.22);background:rgba(90,130,220,.10);color:#a8c2e8;
 }
-.chip i{width:6px;height:6px;border-radius:50%;flex-shrink:0}
-.chip.e{
-  color:#fda4af;border-color:rgb(244 63 94 / .45);
-  background:rgb(244 63 94 / .14);
+.chip.alt{border-color:rgba(139,108,255,.25);background:rgba(139,108,255,.10);color:#c3b2f5}
+.pane-tool .muted{margin-left:auto;font:400 11px var(--mono);color:var(--text-3)}
+.seg{display:inline-flex;padding:2px;border-radius:6px;background:rgba(255,255,255,.04);
+  border:1px solid var(--line);gap:2px}
+.seg button{height:22px;padding:0 10px;border-radius:4px;font:500 11px var(--ui);color:var(--text-3)}
+.seg button.on{background:rgba(90,130,220,.20);color:#cfe0ff;box-shadow:0 0 0 1px rgba(120,160,255,.25) inset}
+.codebox{
+  flex:1;min-height:0;overflow:auto;background:rgba(0,0,0,.22);
+  font:400 12.5px/1.75 var(--mono);
 }
-.chip.e i{background:#f43f5e;box-shadow:0 0 8px #f43f5e}
-.chip.w{
-  color:#fcd34d;border-color:rgb(251 191 36 / .45);
-  background:rgb(251 191 36 / .13);
+.codebox .ln{display:flex;min-width:max-content}
+.codebox .no{
+  flex:0 0 46px;text-align:right;padding-right:12px;color:#414b5a;user-select:none;
+  border-right:1px solid rgba(255,255,255,.035);margin-right:12px;
 }
-.chip.w i{background:#fbbf24;box-shadow:0 0 8px #fbbf24}
-
-/* 诊断卡 */
-.diag{
-  position:relative;display:flex;margin-bottom:11px;
-  background:linear-gradient(165deg,
-    rgb(255 255 255 / .042), rgb(255 255 255 / .014));
-  border:1px solid var(--line);
-  border-radius:13px;overflow:hidden;cursor:pointer;
-  transition:border-color .18s,transform .14s,box-shadow .2s;
+.codebox .tx{white-space:pre;padding-right:24px}
+.codebox .ln:hover{background:rgba(255,255,255,.025)}
+/* asm colors */
+.a-c{color:#5b6673;font-style:italic}
+.a-d{color:#b48ef0}
+.a-l{color:#e0b166}
+.a-m{color:#61afef}
+.a-r{color:#56b6c2}
+.a-n{color:#d8a06a}
+.a-p{color:#c792ea}
+.a-s{color:#9ecb7a}
+/* disasm */
+.ds-addr{color:#5e6b7d}
+.ds-bytes{color:#46505e}
+/* ── diagnostics ────────────────────────────────────────────────────── */
+.diag-sum{display:flex;align-items:center;gap:8px;padding:0 1px 11px;
+  color:var(--text-3);font-size:11.5px}
+.pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:4px;
+  font:600 11px var(--ui)}
+.pill.err{background:rgba(255,107,107,.13);color:#ff9c9c;box-shadow:0 0 0 1px rgba(255,107,107,.18) inset}
+.pill.warn{background:rgba(242,180,92,.13);color:#f3c47e;box-shadow:0 0 0 1px rgba(242,180,92,.16) inset}
+.diag-list{display:flex;flex-direction:column;gap:7px}
+.row{
+  display:flex;gap:11px;padding:11px 13px;border:1px solid var(--line);border-radius:8px;
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.012));
+  cursor:pointer;transition:border-color .12s,box-shadow .12s,transform .12s;
+  position:relative;overflow:hidden;
 }
-.diag.enter{animation:slide .28s cubic-bezier(.2,.9,.3,1) both}
-.diag:hover{transform:translateX(3px)}
-.diag.err:hover{
-  border-color:rgb(244 63 94 / .45);
-  box-shadow:0 6px 30px rgb(244 63 94 / .16);
+/* 卡片聚光：跟着指针走的高光，模拟「鼠标聚焦」 */
+.row::after{
+  content:"";position:absolute;inset:0;pointer-events:none;opacity:0;
+  transition:opacity .18s ease;
+  background:radial-gradient(240px circle at var(--rx,50%) var(--ry,50%),
+    rgba(120,165,255,.16),rgba(120,165,255,.05) 45%,transparent 72%);
 }
-.diag.warn:hover{
-  border-color:rgb(251 191 36 / .45);
-  box-shadow:0 6px 30px rgb(251 191 36 / .14);
+.row:hover::after{opacity:1}
+.row:hover{border-color:#3a4557;box-shadow:0 6px 20px rgba(0,0,0,.30);transform:translateY(-1px)}
+.row:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.row.err{border-left:2px solid var(--err)}
+.row.warn{border-left:2px solid var(--warn)}
+.row .sev{width:7px;height:7px;border-radius:50%;margin-top:6px;flex:0 0 7px}
+.row.err .sev{background:var(--err);box-shadow:0 0 8px rgba(255,107,107,.8)}
+.row.warn .sev{background:var(--warn);box-shadow:0 0 8px rgba(242,180,92,.7)}
+.row .body{flex:1;min-width:0}
+.row .line1{display:flex;align-items:center;gap:8px;margin-bottom:3px}
+.row .code{font:600 10.5px var(--mono);color:var(--text-2);
+  background:rgba(255,255,255,.055);padding:1px 5px;border-radius:3px}
+.row.err .code{color:#ff9c9c;background:rgba(255,107,107,.10)}
+.row.warn .code{color:#f3c47e;background:rgba(242,180,92,.10)}
+.row .ln{margin-left:auto;font:500 10.5px var(--mono);color:var(--text-3)}
+.row .msg{font-size:12.5px;line-height:1.6;color:var(--text);word-break:break-word}
+.row .hint{margin-top:7px;font-size:11.5px;line-height:1.55;color:var(--text-2);
+  display:flex;gap:6px;padding-top:7px;border-top:1px dashed var(--line)}
+.row .hint b{color:#8ab6ff;font-weight:600;flex:0 0 auto}
+.clean{display:flex;align-items:center;gap:12px;padding:15px 16px;border:1px solid var(--line);
+  border-radius:9px;background:linear-gradient(180deg,rgba(74,222,128,.07),rgba(255,255,255,.01))}
+.clean .ic{width:30px;height:30px;flex:0 0 30px;border-radius:50%;display:grid;place-items:center;
+  background:rgba(74,222,128,.13);color:var(--ok);box-shadow:0 0 18px rgba(74,222,128,.18)}
+.clean .ic svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;
+  stroke-linecap:round;stroke-linejoin:round}
+.clean .tx{display:flex;flex-direction:column;gap:2px}
+.clean .tx b{font:600 13px var(--ui)}
+.clean .tx span{font-size:11.5px;color:var(--text-3)}
+.notes{margin-top:14px;border:1px solid var(--line);border-radius:8px;
+  background:rgba(255,255,255,.02);overflow:hidden}
+.notes .h{display:flex;align-items:center;gap:7px;padding:8px 12px;font:600 11.5px var(--ui);
+  color:var(--text-2);border-bottom:1px solid var(--line)}
+.notes .h svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8}
+.notes .item{padding:7px 12px;font-size:11.5px;color:var(--text-3);font-family:var(--mono);
+  border-top:1px solid rgba(255,255,255,.03)}
+.notes .item:first-of-type{border-top:0}
+/* ── empty state ────────────────────────────────────────────────────── */
+.empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:7px;text-align:center;padding:24px;color:var(--text-3)}
+.empty .glyph{
+  width:44px;height:44px;border-radius:12px;display:grid;place-items:center;margin-bottom:6px;
+  border:1px solid var(--line-2);
+  background:linear-gradient(160deg,rgba(90,130,255,.16),rgba(139,108,255,.06));
+  box-shadow:0 8px 26px rgba(70,110,255,.16);
 }
-.diag:focus-visible{outline:2px solid var(--c-violet);outline-offset:2px}
-
-/* 左侧彩条 */
-.diag .edge{width:4px;flex-shrink:0;position:relative}
-.diag .edge::after{
-  content:"";position:absolute;inset:0;filter:blur(7px);opacity:.85;
+.empty .glyph svg{width:20px;height:20px;fill:none;stroke:#9db8e8;stroke-width:1.6;
+  stroke-linecap:round;stroke-linejoin:round}
+.empty h3{font:600 13px var(--ui);color:var(--text-2)}
+.empty p{font-size:11.5px;line-height:1.75;max-width:280px}
+.empty kbd{font:600 10px var(--mono);padding:1px 5px;border-radius:3px;
+  border:1px solid var(--line-2);background:var(--bg-3);color:var(--text-2)}
+.empty .hints{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;justify-content:center;max-width:320px}
+.empty .hints span{font-size:10.5px;color:var(--text-3);border:1px solid var(--line);
+  border-radius:20px;padding:2px 9px;background:rgba(255,255,255,.02)}
+/* ── run view ───────────────────────────────────────────────────────── */
+/* 运行进度：加载条从 0 走到 100，右侧计时；走完即加载完成 */
+.runbar{display:none;flex-direction:column;gap:7px;flex:0 0 auto;
+  padding:9px 11px;border:1px solid var(--line);border-radius:9px;
+  background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,.01))}
+body.running .runbar{display:flex;animation:barIn .2s ease}
+.runbar.leaving{opacity:0;transform:translateY(-3px);transition:opacity .24s ease,transform .24s ease}
+@keyframes barIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.rb-row{display:flex;align-items:center;gap:10px}
+.rb-label{font:600 10.5px var(--mono);letter-spacing:.5px;color:var(--text-3)}
+.rb-track{position:relative;flex:1;height:5px;border-radius:4px;overflow:hidden;
+  background:rgba(255,255,255,.07);box-shadow:inset 0 1px 2px rgba(0,0,0,.35)}
+.rb-fill{position:absolute;left:0;top:0;bottom:0;width:0%;border-radius:4px;
+  background:linear-gradient(90deg,#3f7dff,#8b6cff 52%,#22d3ee);
+  box-shadow:0 0 14px rgba(110,150,255,.55);
+  transition:width .16s cubic-bezier(.25,.8,.3,1)}
+.rb-fill::after{content:"";position:absolute;inset:0;border-radius:4px;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.55),transparent);
+  transform:translateX(-100%);animation:sheen 1.15s linear infinite}
+@keyframes sheen{to{transform:translateX(100%)}}
+.rb-time{font:600 10.5px var(--mono);color:var(--text-2);min-width:46px;text-align:right}
+.stages{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-3);flex-wrap:wrap}
+.stages span{padding:1px 8px;border-radius:20px;border:1px solid transparent;
+  transition:color .18s,border-color .18s,background .18s,box-shadow .18s;white-space:nowrap}
+.stages span.on{color:#d5e4ff;border-color:rgba(90,140,255,.5);background:rgba(77,141,255,.14);
+  box-shadow:0 0 12px rgba(77,141,255,.25)}
+.stages span.done{color:#7ee0b0;border-color:rgba(80,220,150,.28);background:rgba(80,220,150,.08)}
+.stages span.bad{color:#ff9c9c;border-color:rgba(255,107,107,.4);background:rgba(255,107,107,.12)}
+.stages i{font-style:normal;color:#323a46}
+/* 终端逐行淡入 + 完成时的高光扫过 */
+#run-stdout .tl{display:block;animation:lineIn .26s ease both}
+@keyframes lineIn{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.run-box{position:relative}
+.run-box::after{content:"";position:absolute;inset:0;pointer-events:none;opacity:0;
+  background:linear-gradient(100deg,transparent 32%,rgba(150,195,255,.16),transparent 68%)}
+.run-box.flash::after{animation:boxFlash .8s ease-out}
+@keyframes boxFlash{0%{opacity:0;transform:translateX(-45%)}35%{opacity:1}100%{opacity:0;transform:translateX(45%)}}
+/* 运行按钮转圈 */
+.spin{width:12px;height:12px;border-radius:50%;border:1.6px solid rgba(255,255,255,.3);
+  border-top-color:#fff;animation:spin .7s linear infinite;display:none}
+.btn.busy .spin{display:block}
+.btn.busy{opacity:.8;cursor:progress}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* 视图切换与诊断列表的入场 */
+#out,#runview,#irview,#asmview,#disview{animation:viewIn .22s ease}
+@keyframes viewIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.diag-list .row{animation:rowIn .26s ease both}
+.diag-list .row:nth-child(1){animation-delay:0ms}
+.diag-list .row:nth-child(2){animation-delay:26ms}
+.diag-list .row:nth-child(3){animation-delay:52ms}
+.diag-list .row:nth-child(4){animation-delay:78ms}
+.diag-list .row:nth-child(5){animation-delay:104ms}
+.diag-list .row:nth-child(6){animation-delay:130ms}
+.diag-list .row:nth-child(7){animation-delay:156ms}
+.diag-list .row:nth-child(8){animation-delay:182ms}
+@keyframes rowIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.stdin-box{display:flex;flex-direction:column;gap:6px;flex:0 0 auto}
+.stdin-box .lbl{display:flex;align-items:center;justify-content:space-between;
+  font:500 11px var(--ui);color:var(--text-3)}
+#run-stdin{height:66px;min-height:44px;resize:vertical;background:rgba(0,0,0,.28);
+  border:1px solid var(--line-2);border-radius:7px;padding:8px 10px;color:var(--text);
+  -webkit-text-fill-color:var(--text);font:12px/1.6 var(--mono);outline:0}
+#run-stdin::placeholder{color:#525c6a}
+#run-stdin:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(77,141,255,.14)}
+#run-out{flex:1;min-height:0;overflow-y:auto}
+.run-box{border:1px solid var(--line);border-radius:9px;overflow:hidden;
+  background:rgba(0,0,0,.30);box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.rb-head{display:flex;align-items:center;gap:10px;padding:8px 12px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.03);font-size:11.5px}
+.rb-head .dots{display:flex;gap:5px;margin-right:2px}
+.rb-head .dots i{width:8px;height:8px;border-radius:50%;background:#39424f}
+.rb-head .dots i:nth-child(1){background:#ff5f57}
+.rb-head .dots i:nth-child(2){background:#febc2e}
+.rb-head .dots i:nth-child(3){background:#28c840}
+.rb-head .st-ok{color:var(--ok);font-weight:600}
+.rb-head .st-bad{color:var(--err);font-weight:600}
+.rb-head .rt{margin-left:auto;color:var(--text-3);font-family:var(--mono);font-size:11px}
+pre#run-stdout,pre#run-stderr{margin:0;padding:12px 13px;font:12.5px/1.65 var(--mono);
+  white-space:pre-wrap;word-break:break-word;color:#cfd9e4}
+pre#run-stderr{color:#ffb0b0;border-top:1px solid var(--line);background:rgba(255,107,107,.05)}
+.term-cap{padding:6px 12px;font:600 10.5px var(--mono);letter-spacing:.4px;color:var(--text-3);
+  background:rgba(255,255,255,.02);border-top:1px solid var(--line)}
+/* ── status bar ─────────────────────────────────────────────────────── */
+.statusbar{display:flex;align-items:center;padding:0 12px;
+  background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,.012)),rgba(11,14,19,.72);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-top:1px solid var(--line);font-size:11px;color:var(--text-3)}
+.statusbar > *{display:inline-flex;align-items:center;gap:6px}
+.sdiv{width:1px;height:12px;background:var(--line-2);margin:0 11px}
+.st i{width:7px;height:7px;border-radius:50%;background:#5a6472;transition:background .2s}
+.st.busy i{background:var(--warn);animation:pulse 1s ease-in-out infinite}
+.st.ok i{background:var(--ok);box-shadow:0 0 8px rgba(74,222,128,.7)}
+.st.bad i{background:var(--err);box-shadow:0 0 8px rgba(255,107,107,.7)}
+.st.warn i{background:var(--warn);box-shadow:0 0 8px rgba(242,180,92,.6)}
+.statusbar .right{margin-left:auto;gap:11px}
+.statusbar b{color:var(--text-2);font-weight:500}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@media (max-width:900px){
+  main{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}
+  .tag{display:none}
 }
-.diag.err .edge{background:linear-gradient(180deg,#f43f5e,#ec4899)}
-.diag.err .edge::after{background:#f43f5e}
-.diag.warn .edge{background:linear-gradient(180deg,#fbbf24,#f97316)}
-.diag.warn .edge::after{background:#fbbf24}
-
-.diag .content{padding:13px 16px;flex:1;min-width:0}
-.diag .top{
-  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
-  margin-bottom:6px;
-}
-.badge{
-  display:inline-flex;align-items:center;
-  padding:4.5px 9px;border-radius:7px;
-  font:800 10.5px/1 var(--mono);letter-spacing:.05em;
-  flex-shrink:0;
-}
-.diag.err .badge{
-  background:linear-gradient(100deg,
-    rgb(244 63 94 / .26), rgb(236 72 153 / .16));
-  color:#fecdd3;
-  border:1px solid rgb(244 63 94 / .4);
-  box-shadow:0 0 16px rgb(244 63 94 / .2);
-}
-.diag.warn .badge{
-  background:linear-gradient(100deg,
-    rgb(251 191 36 / .26), rgb(249 115 22 / .16));
-  color:#fde68a;
-  border:1px solid rgb(251 191 36 / .4);
-  box-shadow:0 0 16px rgb(251 191 36 / .18);
-}
-.where{
-  font:11.5px/1 var(--mono);color:var(--text-3);
-  display:inline-flex;align-items:center;gap:5px;flex-shrink:0;
-}
-.where b{
-  font-weight:700;font-variant-numeric:tabular-nums;
-  background:linear-gradient(100deg,#67e8f9,#c084fc);
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-}
-.diag .what{
-  font-size:13.5px;line-height:1.62;color:#e9edf7;font-weight:400;
-}
-.diag .fix{
-  margin-top:10px;padding:9px 12px;border-radius:9px;
-  border-left:2.5px solid;
-  border-image:linear-gradient(180deg,#22d3ee,#a855f7) 1;
-  background:linear-gradient(100deg,
-    rgb(34 211 238 / .09), rgb(168 85 247 / .05));
-  font-size:12.5px;line-height:1.7;color:#cbd5e8;
-  display:flex;gap:9px;
-}
-.diag .fix .lbl{
-  font:800 10.5px/1.75 var(--mono);flex-shrink:0;
-  letter-spacing:.04em;
-  background:linear-gradient(100deg,#67e8f9,#c084fc);
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-}
-
-/* 预处理说明 */
-.notes{
-  margin-top:17px;padding:14px 16px;border-radius:13px;
-  background:linear-gradient(165deg,
-    rgb(255 255 255 / .03), rgb(255 255 255 / .008));
-  border:1px solid var(--line);
-}
-.notes .h{
-  display:flex;align-items:center;gap:8px;
-  font:750 10.5px/1 var(--sans);color:var(--text-3);
-  text-transform:uppercase;letter-spacing:.1em;margin-bottom:10px;
-}
-.notes .h svg{width:13px;height:13px;stroke:#818cf8;fill:none;
-              stroke-width:2;stroke-linecap:round}
-.notes .item{
-  display:flex;gap:9px;padding:4px 0;
-  font-size:12.5px;line-height:1.65;color:var(--text-2);
-}
-.notes .item::before{
-  content:"";width:5px;height:5px;border-radius:50%;flex-shrink:0;
-  margin-top:8px;
-  background:linear-gradient(135deg,#22d3ee,#a855f7);
-  box-shadow:0 0 7px rgb(168 85 247 / .6);
-}
-
-/* IR */
-#irpane{display:none;flex:1;overflow:auto;padding:16px}
-body.ir-mode #irpane{display:block}
-body.run-mode #irpane{display:block}
-body.ir-mode #out{display:none}
-body.run-mode #out{display:none}
-/* 运行结果面板 */
-.run-box{margin-bottom:14px;border-radius:11px;overflow:hidden;
-         border:1px solid var(--line)}
-.run-box .rb-head{
-  display:flex;align-items:center;gap:9px;padding:9px 13px;
-  font:600 11.5px/1 var(--mono);letter-spacing:.06em;
-  background:rgb(255 255 255 / .03);border-bottom:1px solid var(--line);
-  color:var(--text-2);text-transform:uppercase;
-}
-.run-box .rb-head .st-ok{color:#6ee7b7}
-.run-box .rb-head .st-bad{color:#fda4af}
-.run-box pre{
-  margin:0;padding:13px 15px;max-height:340px;overflow:auto;
-  font:12.5px/1.7 var(--mono);white-space:pre-wrap;word-break:break-all;
-}
-#run-stdout{color:#dbe7f5;background:rgb(16 19 32 / .5)}
-#run-stderr{color:#fda4af;background:rgb(60 20 28 / .25);
-            border-top:1px solid rgb(244 63 94 / .15)}
-#run-stdin-box{display:flex;flex-direction:column;gap:6px;margin-top:16px}
-#run-stdin-box .lbl{
-  font:600 10.5px/1 var(--mono);color:var(--text-3);
-  text-transform:uppercase;letter-spacing:.08em;
-}
-#run-stdin{
-  width:100%;min-height:64px;resize:vertical;
-  background:rgb(16 19 32 / .55);color:var(--text);
-  border:1px solid var(--line-2);border-radius:9px;
-  padding:10px 13px;outline:0;
-  font:12.5px/1.7 var(--mono);
-}
-#run-stdin:focus{border-color:rgb(34 211 238 / .5)}
-#ir{font:12.5px/1.75 var(--mono);color:#a9b8d4;white-space:pre;tab-size:2}
-#ir .c{color:#5a6884;font-style:italic}
-#ir .l{color:#c084fc;font-weight:600}
-#ir .k{color:#79c0ff;font-weight:600}
-#ir .n{color:#ffa657}
-
-/* 底栏 */
-footer{
-  position:relative;z-index:10;flex-shrink:0;height:34px;
-  display:flex;align-items:center;gap:18px;padding:0 22px;
-  background:rgb(10 12 20 / .82);
-  backdrop-filter:blur(18px);
-  -webkit-backdrop-filter:blur(18px);
-  border-top:1px solid var(--line-2);
-  font:11.5px/1 var(--mono);color:var(--text-3);
-}
-footer::before{
-  content:"";position:absolute;left:0;right:0;top:-1px;height:1px;
-  background:linear-gradient(90deg,
-    transparent, rgb(168 85 247 / .55) 30%,
-    rgb(34 211 238 / .55) 70%, transparent);
-  opacity:.6;
-}
-footer .st{display:inline-flex;align-items:center;gap:7px}
-footer .st i{
-  width:6px;height:6px;border-radius:50%;
-  background:var(--text-3);transition:.2s;
-}
-footer .st.busy i{
-  background:linear-gradient(135deg,#22d3ee,#3b82f6);
-  box-shadow:0 0 9px #22d3ee;animation:pulse 1s infinite;
-}
-footer .st.ok i{
-  background:linear-gradient(135deg,#10b981,#34d399);
-  box-shadow:0 0 9px #10b981;
-}
-footer .st.bad i{
-  background:linear-gradient(135deg,#f43f5e,#ec4899);
-  box-shadow:0 0 9px #f43f5e;
-}
-footer .div{color:var(--line-3)}
-footer .right{margin-left:auto;display:flex;gap:18px;align-items:center}
-footer b{
-  font-weight:700;
-  background:linear-gradient(100deg,#67e8f9,#c084fc);
-  -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;
-}
-
-/* 动效 */
-@keyframes pop{
-  from{opacity:0;transform:scale(.96) translateY(6px)}
-  to{opacity:1;transform:scale(1) translateY(0)}
-}
-@keyframes slide{
-  from{opacity:0;transform:translateX(-8px)}
-  to{opacity:1;transform:translateX(0)}
-}
-@media (prefers-reduced-motion:reduce){
-  *{animation:none!important;transition:none!important}
-  #out{scroll-behavior:auto}
-}
-@media (max-width:960px){
-  main{grid-template-columns:1fr;grid-template-rows:1fr 1fr;
-       padding:10px;gap:10px}
-  .subtitle,.glyph-watermark{display:none}
-  header{height:58px;padding:0 14px;gap:9px}
-  .btn span.lbl{display:none}
-  .btn{padding:0 11px}
-  .mark{width:30px;height:30px}
-}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+/* ── 生成被阻断：把错误变成可跳转的清单，而不是一句死话 ── */
+.blocked{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  padding:40px 26px;text-align:center}
+.blocked .bk-ic{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;margin-bottom:14px;
+  background:rgba(255,107,107,.1);border:1px solid rgba(255,107,107,.28);color:#ff9c9c}
+.blocked .bk-ic svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;
+  stroke-linecap:round;stroke-linejoin:round}
+.blocked h3{font:600 14px var(--ui);color:var(--text);letter-spacing:-.01em}
+.blocked .bk-sub{margin-top:7px;font-size:11.5px;line-height:1.7;color:var(--text-3);max-width:380px}
+.blocked .bk-list{margin-top:18px;width:100%;max-width:520px;display:flex;flex-direction:column;
+  gap:6px;text-align:left}
+.blocked .bk-item{display:flex;gap:9px;align-items:baseline;padding:9px 12px;border-radius:9px;
+  cursor:pointer;background:rgba(255,107,107,.05);border:1px solid rgba(255,107,107,.16);
+  transition:background .16s,border-color .16s}
+.blocked .bk-item:hover{background:rgba(255,107,107,.11);border-color:rgba(255,107,107,.34)}
+.blocked .bk-item .bk-ln{font:600 10.5px var(--mono);color:#ff9c9c;flex:0 0 auto}
+.blocked .bk-item .bk-code{font:600 10px var(--mono);padding:1px 5px;border-radius:3px;flex:0 0 auto;
+  background:rgba(255,107,107,.14);color:#ffb3b3}
+.blocked .bk-item .bk-msg{font-size:11.5px;color:var(--text-2);line-height:1.5}
+.blocked .bk-raw{margin-top:16px;max-width:520px;font:11px/1.7 var(--mono);color:var(--text-3);
+  word-break:break-word}
+.blocked .bk-act{margin-top:20px;display:flex;gap:8px}
 </style>
 </head>
-<body>
+<body data-view="diag">
 
-<!-- 背景 -->
-<div class="bg">
+<div class="bg" aria-hidden="true">
   <div class="orb orb-1"></div>
   <div class="orb orb-2"></div>
   <div class="orb orb-3"></div>
   <div class="orb orb-4"></div>
   <div class="grid"></div>
-  <div class="stripes"></div>
-  <div class="dots"></div>
-  <div class="ring ring-1"></div>
-  <div class="ring ring-2"></div>
-  <div class="glyph-watermark">&lt;/&gt;</div>
-  <div class="cursor-light" id="clight"></div>
   <div class="noise"></div>
+  <div class="watermark">&lt;/&gt;</div>
 </div>
+<div class="cursor-light" id="clight" aria-hidden="true"></div>
+<div class="cursor-core" id="ccore" aria-hidden="true"></div>
 
-<!-- 渐变定义（给空状态 SVG 用） -->
-<svg width="0" height="0" style="position:absolute">
-  <defs>
-    <linearGradient id="emptyGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#c084fc"/>
-      <stop offset="50%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-  </defs>
-</svg>
-
-<header>
+<header class="topbar">
   <div class="brand">
-    <div class="mark"><span>&lt;/&gt;</span></div>
-    <div class="title-wrap">
-      <div class="title">csub 诊断台</div>
-      <div class="subtitle">C SUBSET COMPILER · v2.2.3</div>
-    </div>
+    <span class="logo">&lt;/&gt;</span>
+    <b>csub</b>
+    <span class="ver">v2.3.0</span>
+    <span class="tag">C 子集编译器 · 教学版</span>
   </div>
-  <div class="spacer"></div>
-
-  <button class="btn" id="btn-sample" title="载入含 4 个典型问题的示例">
-    <svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>
-    <span class="lbl">示例</span>
-  </button>
-  <button class="btn" id="btn-ir" title="查看三地址码">
-    <svg viewBox="0 0 24 24"><path d="M4 6h6M4 12h10M4 18h6"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/></svg>
-    <span class="lbl">三地址码</span>
-  </button>
-  <button class="btn" id="btn-clear" title="清空">
-    <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
-    <span class="lbl">清空</span>
-  </button>
-  <button class="btn" id="btn-run" title="真实编译并运行（带输入输出）">
-    <svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg>
-    <span class="lbl">运行</span>
-  </button>
-  <button class="btn primary" id="btn-check">
-    <svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>
-    检查 <kbd>Ctrl ↵</kbd>
-  </button>
+  <div class="grow"></div>
+  <div class="actions">
+    <button class="btn ghost" id="btn-sample" title="载入含若干典型问题的示例">
+      <svg viewBox="0 0 24 24"><path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6"/></svg>
+      示例
+    </button>
+    <button class="btn ghost" id="btn-clear" title="清空编辑器">
+      <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>
+      清空
+    </button>
+    <span class="vdiv"></span>
+    <button class="btn" id="btn-asm" title="查看生成的 x86-64 汇编">
+      <svg viewBox="0 0 24 24"><path d="M4 7h6M4 12h9M4 17h6"/><circle cx="18" cy="7" r="1.8"/><circle cx="18" cy="17" r="1.8"/></svg>
+      汇编
+    </button>
+    <button class="btn" id="btn-run" title="编译、链接并运行（可带 stdin）">
+      <svg viewBox="0 0 24 24"><path d="M7 4.5l12 7.5-12 7.5z"/></svg>
+      <span class="spin"></span><span class="bt">运行</span>
+    </button>
+    <button class="btn primary" id="btn-check" title="检查代码（Ctrl + Enter）">
+      <svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>
+      检查 <kbd>Ctrl</kbd><kbd>↵</kbd>
+    </button>
+  </div>
 </header>
 
 <main>
   <section class="pane">
-    <div class="corner"></div>
     <div class="pane-head">
-      <span class="lamp on" id="lamp-src"></span>
-      <span class="name">源代码</span>
-      <div class="meta">
-        <span id="meta-lines">0 行</span>
-        <span class="sep">/</span>
+      <div class="file"><span class="dot"></span>main.c</div>
+      <div class="head-right">
+        <span class="lang">C</span><span class="sep">·</span>
+        <span id="meta-lines">0 行</span><span class="sep">·</span>
         <span id="meta-chars">0 字符</span>
       </div>
     </div>
     <div class="editor">
-      <div class="gutter" id="gutter">1</div>
-      <div class="code-wrap">
-        <pre class="hl" id="hl" aria-hidden="true"></pre>
-        <textarea id="code" spellcheck="false" autocomplete="off"
-          autocapitalize="off" autofocus
-          placeholder="在此粘贴 C 代码&#10;&#10;支持 #include / 宏 / 结构体 / 指针 / 递归&#10;&#10;Ctrl + Enter  检查"></textarea>
+      <div class="cmhost">
+        <div id="editor" aria-label="C 源代码"></div>
+        <div class="cm-ph" id="cmPh">在此粘贴 C 代码<br><br>支持 #include / 宏 / 结构体 / 指针 / 递归<br><br>Ctrl + Enter 检查 · Ctrl + F 查找</div>
       </div>
     </div>
   </section>
 
   <section class="pane">
-    <div class="corner"></div>
-    <div class="pane-head">
-      <span class="lamp" id="lamp-out"></span>
-      <span class="name" id="name-out">诊断</span>
-      <div class="meta" id="meta-out"></div>
+    <div class="tabs" role="tablist" aria-label="输出面板">
+      <button class="tab on" data-view="diag" role="tab" aria-selected="true">
+        诊断 <span class="cnt" id="tab-diag-cnt"></span>
+      </button>
+      <button class="tab" data-view="run" role="tab" aria-selected="false">运行</button>
+      <span class="tabsep"></span>
+      <button class="tab" data-view="ir" role="tab" aria-selected="false">三地址码</button>
+      <span class="chev">›</span>
+      <button class="tab" data-view="asm" role="tab" aria-selected="false">汇编</button>
+      <span class="chev">›</span>
+      <button class="tab" data-view="disasm" role="tab" aria-selected="false">机器码</button>
     </div>
-    <div id="out">
-      <div class="empty">
-        <div class="glyph">
-          <svg viewBox="0 0 24 24">
-            <path d="M12 9v4M12 17h.01"/>
-            <path d="M10.3 3.9L2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>
-          </svg>
-        </div>
-        <h3>等待检查</h3>
-        <p>把代码贴进左边，按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>。<br>
-           每条诊断会带行号、严重级别和修改建议。</p>
-        <div class="caps">
-          <div class="cap cap-1"><i class="dot"></i>
-            类型混淆 · 未初始化 · scanf 漏 &amp;</div>
-          <div class="cap cap-2"><i class="dot"></i>
-            越界 · 死循环 · 漏 return · 冗余表达式</div>
-          <div class="cap cap-3"><i class="dot"></i>
-            算法逻辑错、内存泄漏 → <b>查不到</b></div>
+    <div class="views">
+      <div class="view" id="out">
+        <div class="empty">
+          <div class="glyph">
+            <svg viewBox="0 0 24 24"><path d="M12 8v4M12 16h.01"/>
+              <path d="M10.3 3.9L2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+          </div>
+          <h3>等待检查</h3>
+          <p>把代码贴进左侧，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>。<br>每条诊断会给出位置、级别与修改建议。</p>
+          <div class="hints">
+            <span>类型混淆</span><span>未初始化</span><span>scanf 漏 &amp;</span>
+            <span>越界</span><span>死循环</span><span>漏 return</span>
+          </div>
         </div>
       </div>
-    </div>
-    <div id="irpane">
-      <div id="run-stdin-box">
-        <span class="lbl">程序输入（stdin，scanf 从这里读）</span>
-        <textarea id="run-stdin" spellcheck="false"
-          placeholder="每行一个输入项，例如：&#10;3 5"></textarea>
+
+      <div class="view" id="runview">
+        <div class="runbar" id="runbar">
+          <div class="rb-row">
+            <span class="rb-label">RUN</span>
+            <div class="rb-track"><div class="rb-fill" id="rb-fill"></div></div>
+            <span class="rb-time" id="rb-time">0.0s</span>
+          </div>
+          <div class="stages" id="run-stages">
+            <span>词法/语法</span><i>›</i><span>三地址码</span><i>›</i>
+            <span>汇编</span><i>›</i><span>链接</span><i>›</i><span>执行</span>
+          </div>
+        </div>
+        <div class="stdin-box">
+          <label class="lbl" for="run-stdin">
+            <span>标准输入 · stdin</span>
+            <span>scanf 从这里读取</span>
+          </label>
+          <textarea id="run-stdin" spellcheck="false"
+            placeholder="每行一个输入项，例如：&#10;3 5"></textarea>
+        </div>
+        <div id="run-out">
+          <div class="empty" style="min-height:220px">
+            <div class="glyph">
+              <svg viewBox="0 0 24 24"><path d="M7 4.5l12 7.5-12 7.5z"/></svg>
+            </div>
+            <h3>尚未运行</h3>
+            <p>点击右上角「运行」，csub 会生成真正的 x86-64 汇编，交给 gcc 汇编链接后执行。</p>
+          </div>
+        </div>
       </div>
-      <div id="run-out"></div>
+
+      <div class="view" id="irview">
+        <div class="pane-tool">
+          <span class="chip">三地址码</span>
+          <span class="seg" id="ir-seg">
+            <button data-sec="before" class="on">优化前</button>
+            <button data-sec="after">优化后</button>
+          </span>
+          <span class="muted" id="ir-stat"></span>
+        </div>
+        <div class="codebox" id="ir-box"></div>
+      </div>
+
+      <div class="view" id="asmview">
+        <div class="pane-tool">
+          <span class="chip">x86-64 · Intel 语法</span>
+          <span class="muted" id="asm-stat"></span>
+        </div>
+        <div class="codebox" id="asm-box"></div>
+      </div>
+
+      <div class="view" id="disview">
+        <div class="pane-tool">
+          <span class="chip alt">objdump -d -Mintel</span>
+          <span class="muted" id="dis-stat"></span>
+        </div>
+        <div class="codebox" id="dis-box"></div>
+      </div>
     </div>
   </section>
 </main>
 
-<footer>
+<footer class="statusbar">
   <span class="st" id="f-state"><i></i><span>就绪</span></span>
-  <span class="div">│</span>
+  <span class="sdiv"></span>
   <span>39 条规则</span>
-  <span class="div">│</span>
+  <span class="sdiv"></span>
   <span>零误报验证 <b>42</b> 份真实代码</span>
-  <div class="right">
+  <span class="right">
     <span id="f-count">—</span>
-    <span class="div">│</span>
+    <span class="sdiv"></span>
     <span id="f-size">0 行</span>
-  </div>
+  </span>
 </footer>
 
+<script src="/cm/codemirror.min.js"></script>
+<script src="/cm/clike.min.js"></script>
+<script src="/cm/closebrackets.min.js"></script>
+<script src="/cm/matchbrackets.min.js"></script>
+<script src="/cm/active-line.min.js"></script>
+<script src="/cm/searchcursor.min.js"></script>
+<script src="/cm/search.min.js"></script>
+<script src="/cm/dialog.min.js"></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const code = $('code'), gutter = $('gutter'), out = $('out');
-const hl = $('hl'), irPre = $('ir');
+if(location.hash==='#t'){setTimeout(()=>{$('btn-sample').click();},300)}
+const out = $('out');
+
+/* 真编辑器（CodeMirror）：任意位置点一下就能改，选区/撤销/查找都是原生的 */
+const cm = CodeMirror($('editor'), {
+  value: '',
+  mode: 'text/x-csrc',
+  theme: 'csub',
+  lineNumbers: true,
+  lineWrapping: false,
+  indentUnit: 4,
+  tabSize: 4,
+  indentWithTabs: false,
+  smartIndent: true,
+  autoCloseBrackets: true,
+  matchBrackets: true,
+  styleActiveLine: true,
+  gutters: ['CodeMirror-linenumbers', 'marks'],
+  extraKeys: {
+    'Ctrl-Enter': () => runCheck(),
+    'Cmd-Enter': () => runCheck(),
+    'Tab': c => { if (c.somethingSelected()) c.indentSelection('add');
+                  else c.replaceSelection('    ', 'end'); },
+    'Ctrl-F': 'findPersistent',
+    'Cmd-F': 'findPersistent',
+    'Shift-Ctrl-F': 'replace',
+    'Ctrl-G': 'findNext',
+    'Shift-Ctrl-G': 'findPrev'
+  }
+});
+/* 兼容层：页面前面写的是 textarea 的老接口，这里换成 CodeMirror 的实现 */
+const code = {
+  get value() { return cm.getValue(); },
+  set value(v) { cm.setValue(v); },
+  get selectionStart() { return cm.indexFromPos(cm.getCursor()); },
+  setSelectionRange(a, b) { cm.setSelection(cm.posFromIndex(a), cm.posFromIndex(b)); },
+  get scrollTop() { return cm.getScrollInfo().top; },
+  set scrollTop(v) { const i = cm.getScrollInfo(); cm.scrollTo(i.left, v); },
+  get clientHeight() { return cm.getScrollInfo().clientHeight; },
+  focus() { cm.focus(); }
+};
+const ICON = {
+  check: '<svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>',
+  info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4.5M12 8h.01"/></svg>'
+};
+
+/* 鼠标聚光：主光斑 + 内核光点跟随指针，网格微位移做视差 */
+(function(){
+  const cl = $('clight'), cc = $('ccore');
+  let mx = 0, my = 0, raf = 0, seen = false;
+  const root = document.documentElement;
+  function frame(){
+    raf = 0;
+    const t = `translate3d(${mx}px,${my}px,0)`;
+    cl.style.transform = t; cc.style.transform = t;
+    root.style.setProperty('--mx', mx + 'px');
+    root.style.setProperty('--my', my + 'px');
+  }
+  addEventListener('pointermove', e => {
+    mx = e.clientX; my = e.clientY;
+    if (!seen){ seen = true; document.body.classList.add('has-cursor'); }
+    if (!raf) raf = requestAnimationFrame(frame);
+  }, {passive: true});
+  addEventListener('pointerdown', e => {           // 按下时内核闪一下
+    cc.style.animation = 'none'; void cc.offsetWidth;
+    cc.style.animation = 'corePulse .45s ease-out';
+  }, {passive: true});
+  document.documentElement.addEventListener('mouseleave', () => {
+    document.body.classList.remove('has-cursor'); seen = false;
+  });
+  /* 诊断卡片内的高光跟指针 */
+  document.addEventListener('pointermove', e => {
+    const row = e.target.closest && e.target.closest('.row');
+    if (!row) return;
+    const r = row.getBoundingClientRect();
+    row.style.setProperty('--rx', (e.clientX - r.left) + 'px');
+    row.style.setProperty('--ry', (e.clientY - r.top) + 'px');
+  }, {passive: true});
+})();
 
 const SAMPLE = `#include <stdio.h>
 #include <stdlib.h>
@@ -1288,6 +1023,7 @@ int main() {
 `;
 
 let errLines = new Set(), warnLines = new Set();
+let dirty = true;            // 代码改动后，派生视图需要重新生成
 
 /* ═══ 语法高亮 ═══ */
 const KW = new Set(['if','else','while','for','return','break','continue',
@@ -1351,25 +1087,53 @@ function hlLine(line) {
   return out;
 }
 
-function renderHighlight() {
-  // 先记下滚动位置：innerHTML 重设会把 .hl 的 scrollTop 归零，
-  // 用户滚动到一半时输入，文字会跳回顶部（实测错位加剧）。
-  const st = hl.scrollTop;
-  hl.innerHTML = code.value.split('\n').map(hlLine).join('\n');
-  hl.scrollTop = st;
+/* 高亮由 CodeMirror 自己做，这里只留空实现给老调用点 */
+function renderHighlight() {}
+
+/* ═══ 汇编高亮 ═══ */
+const REG = /\b(rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r10|r11|r12|r13|r14|r15|eax|ebx|ecx|edx|esi|edi|ebp|esp|ax|bx|cx|dx|al|bl|cl|dl|xmm\d+)\b/g;
+const PTRW = /\b(PTR|BYTE|WORD|DWORD|QWORD)\b/g;
+const NUM = /\b(0x[0-9a-fA-F]+|-?\d+)\b/g;
+
+function hlAsm(line) {
+  if (/^\s*#/.test(line) || /^\s*$/.test(line)) {
+    return `<span class="a-c">${esc(line)}</span>`;
+  }
+  if (/^\s*\./.test(line)) return `<span class="a-d">${esc(line)}</span>`;
+  const lab = line.match(/^(\s*)([A-Za-z_.$][\w.$]*:)(.*)$/);
+  if (lab) return lab[1] + `<span class="a-l">${esc(lab[2])}</span>` + asmOps(lab[3]);
+  return asmOps(line);
+}
+function asmOps(s) {
+  const m = s.match(/^(\s*)([a-z][a-z0-9.]*)([\s\S]*)$/i);
+  let head = '', rest = s;
+  if (m) { head = m[1] + `<span class="a-m">${esc(m[2])}</span>`; rest = m[3]; }
+  return head + esc(rest)
+    .replace(PTRW, '<span class="a-p">$1</span>')
+    .replace(/(_str_\d+|\.L[\w.]+)/g, '<span class="a-s">$1</span>')
+    .replace(NUM, '<span class="a-n">$1</span>')
+    .replace(REG, '<span class="a-r">$1</span>');
+}
+function numbered(lines, hler) {
+  return lines.map((l, i) =>
+    `<div class="ln"><span class="no">${i + 1}</span><span class="tx">${hler(l)}</span></div>`
+  ).join('');
 }
 
-/* ═══ 行号 ═══ */
-function renderGutter() {
-  const n = Math.max(code.value.split('\n').length, 1);
-  const buf = [];
-  for (let i = 1; i <= n; i++) {
-    const c = errLines.has(i) ? ' err' : warnLines.has(i) ? ' warn' : '';
-    buf.push(`<div class="gl${c}">${i}</div>`);
-  }
-  gutter.innerHTML = buf.join('');
-  gutter.scrollTop = code.scrollTop;
+/* ═══ 行号 / 错误点 ═══ */
+function paintMarks() {
+  cm.clearGutter('marks');
+  const total = cm.lineCount();
+  const dot = kind => { const d = document.createElement('div'); d.className = 'gm ' + kind; return d; };
+  for (const ln of warnLines)
+    if (ln >= 1 && ln <= total && !errLines.has(ln)) cm.setGutterMarker(ln - 1, 'marks', dot('warn'));
+  for (const ln of errLines)
+    if (ln >= 1 && ln <= total) cm.setGutterMarker(ln - 1, 'marks', dot('err'));
 }
+function renderGutter() { paintMarks(); }
+
+let curLine = 0;
+function updateCaret() {}
 
 function refreshMeta() {
   const v = code.value;
@@ -1385,40 +1149,34 @@ function setState(cls, text) {
   el.lastElementChild.textContent = text;
 }
 
-/* ═══ 事件 ═══ */
-code.addEventListener('input', () => {
-  errLines.clear(); warnLines.clear();
-  renderGutter(); refreshMeta(); renderHighlight();
-});
-code.addEventListener('scroll', () => {
-  gutter.scrollTop = code.scrollTop;
-  hl.scrollTop = code.scrollTop;
-  hl.scrollLeft = code.scrollLeft;
-});
-code.addEventListener('keydown', e => {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const s = code.selectionStart, t = code.selectionEnd;
-    code.value = code.value.slice(0, s) + '    ' + code.value.slice(t);
-    code.selectionStart = code.selectionEnd = s + 4;
-    renderGutter(); refreshMeta(); renderHighlight();
-  }
+/* ═══ 视图切换 ═══ */
+const LOADERS = {ir: loadIr, asm: loadAsm, disasm: loadDisasm};
+function setView(v) {
+  document.body.dataset.view = v;
+  document.querySelectorAll('.tab').forEach(t => {
+    const on = t.dataset.view === v;
+    t.classList.toggle('on', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if (LOADERS[v]) LOADERS[v]();
+}
+document.querySelectorAll('.tab').forEach(t => {
+  t.onclick = () => setView(t.dataset.view);
 });
 
-/* 光标光晕 */
-const clight = $('clight');
-let raf = null;
-window.addEventListener('mousemove', e => {
-  document.body.classList.add('has-cursor');
-  if (raf) return;
-  raf = requestAnimationFrame(() => {
-    clight.style.left = e.clientX + 'px';
-    clight.style.top = e.clientY + 'px';
-    raf = null;
-  });
+/* ═══ 事件 ═══ */
+function markDirty() {
+  dirty = true;
+  $('ir-stat').textContent = '';
+  $('asm-stat').textContent = '';
+  $('dis-stat').textContent = '';
+}
+cm.on('change', () => {
+  errLines.clear(); warnLines.clear();
+  markDirty(); paintMarks(); refreshMeta();
+  $('cmPh').classList.toggle('off', cm.getValue() !== '');
 });
-window.addEventListener('mouseleave',
-  () => document.body.classList.remove('has-cursor'));
+cm.on('cursorActivity', () => { curLine = cm.getCursor().line + 1; });
 
 /* ═══ 请求 ═══ */
 async function post(path, body) {
@@ -1433,12 +1191,11 @@ async function post(path, body) {
 
 async function runCheck() {
   const src = code.value;
+  setView('diag');
   if (!src.trim()) {
     out.innerHTML = `<div class="empty">
-      <div class="glyph"><svg viewBox="0 0 24 24">
-        <path d="M12 9v4M12 17h.01"/>
-        <path d="M10.3 3.9L2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>
-      </svg></div><h3>代码是空的</h3><p>先粘贴一些 C 代码</p></div>`;
+      <div class="glyph">${ICON.info}</div>
+      <h3>代码是空的</h3><p>先粘贴一些 C 代码</p></div>`;
     setState('', '就绪');
     return;
   }
@@ -1446,17 +1203,14 @@ async function runCheck() {
   try {
     render(await post('/api/check', {code: src}));
   } catch (e) {
-    out.innerHTML = `<div class="summary bad">
-      <div class="icon"><svg viewBox="0 0 24 24">
-        <circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>
-      </svg></div>
-      <div class="text"><div class="big">请求失败</div>
-        <div class="small">${esc(e.message)}</div></div></div>`;
+    out.innerHTML = `<div class="clean" style="border-color:#5b2a2a">
+      <span class="ic" style="background:rgba(255,107,107,.12);color:#ff9c9c">${ICON.info}</span>
+      <div class="tx"><b>请求失败</b><span>${esc(e.message)}</span></div></div>`;
     setState('bad', '请求失败');
   }
 }
 
-/* ═══ 渲染 ═══ */
+/* ═══ 渲染诊断 ═══ */
 function render(data) {
   const ds = data.diags || [];
   const nE = ds.filter(d => d.level === 'error').length;
@@ -1469,208 +1223,382 @@ function render(data) {
       else warnLines.add(d.line);
     }
   }
-  renderGutter();
+  curLine = 0;
+  renderGutter(); updateCaret();
 
   let html = '';
-
   if (!ds.length) {
-    html += `<div class="summary good">
-      <div class="icon"><svg viewBox="0 0 24 24">
-        <path d="M20 6L9 17l-5-5"/></svg></div>
-      <div class="text">
-        <div class="big">没有发现问题</div>
-        <div class="small">这段代码通过了 39 条检查</div>
-      </div>
-      <div class="chips"><span class="chip">0 条</span></div>
+    html += `<div class="clean">
+      <span class="ic">${ICON.check}</span>
+      <div class="tx"><b>没有发现问题</b><span>已通过 39 条规则检查</span></div>
     </div>`;
   } else {
-    html += `<div class="summary ${nE ? 'bad' : 'good'}">
-      <div class="icon"><svg viewBox="0 0 24 24">
-        ${nE ? '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>'
-             : '<path d="M20 6L9 17l-5-5"/>'}
-      </svg></div>
-      <div class="text">
-        <div class="big">${nE ? '发现 ' + nE + ' 个错误' : '只有警告'}</div>
-        <div class="small">${nE ? '这些问题通常会导致程序出错'
-                                : '不影响编译，但建议检查'}</div>
-      </div>
-      <div class="chips">
-        ${nE ? `<span class="chip e"><i></i>${nE} 错误</span>` : ''}
-        ${nW ? `<span class="chip w"><i></i>${nW} 警告</span>` : ''}
-      </div>
-    </div>`;
-  }
-
-  for (const d of ds) {
-    const lv = d.level === 'error' ? 'err' : 'warn';
-    html += `<div class="diag ${lv} enter" data-line="${d.line}"
-                  tabindex="0" role="button">
-      <div class="edge"></div>
-      <div class="content">
-        <div class="top">
-          <span class="badge">${esc(d.code)}</span>
-          <span class="where">
-            <svg viewBox="0 0 24 24" width="11" height="11"
-                 fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M4 6h16M4 12h16M4 18h10"/>
-            </svg> 第 <b>${d.line}</b> 行
-          </span>
+    html += `<div class="diag-sum">
+      ${nE ? `<span class="pill err">${nE} 个错误</span>` : ''}
+      ${nW ? `<span class="pill warn">${nW} 个警告</span>` : ''}
+      <span>共 ${ds.length} 条 · 点击可跳到对应行</span>
+    </div><div class="diag-list">`;
+    for (const d of ds) {
+      const lv = d.level === 'error' ? 'err' : 'warn';
+      html += `<article class="row ${lv}" data-line="${d.line}" tabindex="0" role="button">
+        <span class="sev"></span>
+        <div class="body">
+          <div class="line1">
+            <span class="code">${esc(d.code)}</span>
+            <span class="ln">${d.line > 0 ? '第 ' + d.line + ' 行' : ''}</span>
+          </div>
+          <div class="msg">${esc(d.msg)}</div>
+          ${d.hint ? `<div class="hint"><b>建议</b><span>${esc(d.hint)}</span></div>` : ''}
         </div>
-        <div class="what">${esc(d.msg)}</div>
-        ${d.hint ? `<div class="fix"><span class="lbl">建议</span>
-          <span>${esc(d.hint)}</span></div>` : ''}
-      </div>
-    </div>`;
-  }
-
-  if (data.notes && data.notes.length) {
-    html += `<div class="notes"><div class="h">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/>
-        <path d="M12 16v-4M12 8h.01"/></svg>预处理说明</div>`;
-    for (const n of data.notes)
-      html += `<div class="item"><span>${esc(n)}</span></div>`;
+      </article>`;
+    }
     html += `</div>`;
   }
 
-  out.innerHTML = `<div class="flow">${html}</div>`;
+  if (data.notes && data.notes.length) {
+    html += `<div class="notes"><div class="h">${ICON.info} 预处理说明</div>`;
+    for (const n of data.notes) html += `<div class="item">${esc(n)}</div>`;
+    html += `</div>`;
+  }
 
-  out.querySelectorAll('.diag').forEach(el => {
+  out.innerHTML = html;
+
+  out.querySelectorAll('.row').forEach(el => {
     const go = () => jumpTo(parseInt(el.dataset.line, 10));
     el.onclick = go;
     el.onkeydown = e => {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
     };
-    el.addEventListener('animationend',
-      () => el.classList.remove('enter'), {once: true});
   });
 
-  const lamp = $('lamp-out');
-  lamp.className = 'lamp ' + (nE ? 'err' : (ds.length ? 'on' : ''));
-  $('meta-out').textContent = ds.length ? ds.length + ' 条' : '';
-  $('f-count').textContent = ds.length
-    ? `${nE} 错误 · ${nW} 警告` : '0 条';
-  setState(nE ? 'bad' : (ds.length ? '' : 'ok'),
+  const cnt = $('tab-diag-cnt');
+  cnt.textContent = ds.length || '';
+  cnt.className = 'cnt' + (nE ? ' err' : '');
+  $('f-count').textContent = ds.length ? `${nE} 错误 · ${nW} 警告` : '0 条';
+  setState(nE ? 'bad' : (ds.length ? 'warn' : 'ok'),
            ds.length ? `${ds.length} 条诊断` : '通过');
 }
 
 function jumpTo(line) {
   if (!line || line < 1) return;
-  const lines = code.value.split('\n');
-  let pos = 0;
-  for (let i = 0; i < line - 1 && i < lines.length; i++)
-    pos += lines[i].length + 1;
-  code.focus();
-  code.setSelectionRange(pos, pos + (lines[line - 1] || '').length);
-  code.scrollTop = Math.max(0, (line - 7) * 22.2);
-  gutter.scrollTop = code.scrollTop;
-  hl.scrollTop = code.scrollTop;
-  hl.scrollLeft = code.scrollLeft;
+  const n = Math.min(line, cm.lineCount());
+  cm.focus();
+  cm.setSelection({line: n - 1, ch: 0}, {line: n - 1, ch: cm.getLine(n - 1).length});
+  cm.scrollIntoView({line: n - 1, ch: 0}, 120);
 }
 
-/* ═══ IR ═══ */
-async function showIr() {
-  if (!code.value.trim()) return;
-  document.body.classList.add('ir-mode');
-  $('name-out').textContent = '三地址码';
-  irPre.textContent = '生成中…';
+/* ═══ 三地址码 ═══ */
+let irSections = {before: '', after: ''};
+let irSection = 'before';
+
+function splitIr(text) {
+  const lines = String(text || '').split('\n');
+  const res = {before: [], after: []};
+  let cur = null, stat = '';
+  for (const ln of lines) {
+    if (/^;\s*-+\s*优化前/.test(ln)) { cur = res.before; continue; }
+    if (/^;\s*-+\s*优化后/.test(ln)) { cur = res.after; continue; }
+    if (/^;\s*指令数/.test(ln)) { stat = ln.replace(/^;\s*/, '').trim(); continue; }
+    if (cur) cur.push(ln);
+  }
+  return {before: res.before.join('\n').replace(/\s+$/, ''),
+          after: res.after.join('\n').replace(/\s+$/, ''), stat: stat};
+}
+
+function showIrSection(sec) {
+  irSection = sec;
+  document.querySelectorAll('#ir-seg button').forEach(b =>
+    b.classList.toggle('on', b.dataset.sec === sec));
+  const txt = irSections[sec];
+  $('ir-box').innerHTML = txt
+    ? numbered(txt.split('\n'), hlIr)
+    : '<div class="empty" style="height:auto;padding:40px"><h3>没有内容</h3></div>';
+}
+$('ir-seg').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (b) showIrSection(b.dataset.sec);
+});
+
+function hlIr(line) {
+  const s = esc(line);
+  if (/^\s*;/.test(line)) return `<span class="a-c">${s}</span>`;
+  const lab = line.match(/^(\s*)([A-Za-z_]\w*:)\s*$/);
+  if (lab) return lab[1] + `<span class="a-l">${esc(lab[2])}</span>`;
+  return s
+    .replace(/\b(func\s+\w+|L\d+|end\s+func\s+\w+)\b/g, '<span class="a-l">$1</span>')
+    .replace(/\b(return|call|goto|ifFalse|ifTrue|if)\b/g, '<span class="a-m">$1</span>')
+    .replace(/\b(t\d+)\b/g, '<span class="a-r">$1</span>')
+    .replace(/\b(-?\d+)\b/g, '<span class="a-n">$1</span>')
+    .replace(/("[^"]*")/g, '<span class="a-s">$1</span>');
+}
+
+async function loadIr(force) {
+  if (!code.value.trim()) {
+    irSections = {before: '（没有代码）', after: ''};
+    showIrSection('before');
+    return;
+  }
+  if (!dirty && !force && irSections.before) {
+    showIrSection(irSection); return;
+  }
+  $('ir-box').innerHTML = '<div class="empty" style="height:auto;padding:40px"><h3>生成中…</h3></div>';
   try {
     const d = await post('/api/ir', {code: code.value});
-    irPre.innerHTML = esc(d.ir || '（空）')
-      .replace(/^(\s*;.*)$/gm, '<span class="c">$1</span>')
-      .replace(/\b(func\s+\w+|L\d+):/g, '<span class="l">$1:</span>')
-      .replace(/\b(return|call|goto|ifFalse|if)\b/g,
-               '<span class="k">$1</span>');
+    const sp = splitIr(d.ir || '');
+    irSections = {before: sp.before, after: sp.after || sp.before};
+    $('ir-stat').textContent = sp.stat || '';
+    showIrSection('before');
     setState('ok', 'IR 已生成');
   } catch (e) {
-    irPre.textContent = '生成失败：' + e.message;
+    $('ir-box').textContent = '生成失败：' + e.message;
+    setState('bad', 'IR 生成失败');
   }
 }
 
-/* ═══ 真实编译运行 ═══ */
+/* ═══ 生成被阻断 ═══ */
+/* 语义检查没过时后端只回一句 error。光把这句话贴出来，人只会以为功能坏了——
+   所以这里再查一次诊断，把真正卡住的错误列成可点击的清单。 */
+async function showBlocked(box, kind, err) {
+  let errs = [];
+  try {
+    const d = await post('/api/check', {code: code.value});
+    errs = (d.diags || []).filter(x => x.level === 'error');
+  } catch (_) {}
+  const ic = `<span class="bk-ic">${ICON.info}</span>`;
+  if (!errs.length) {
+    box.innerHTML = `<div class="blocked">${ic}<h3>暂时生成不了${kind}</h3>
+      <p class="bk-sub">编译器没能走完这一步，下面是它给出的原因。</p>
+      <div class="bk-raw">${esc(err || '未知错误')}</div></div>`;
+    return;
+  }
+  let list = '';
+  for (const d of errs.slice(0, 8)) {
+    list += `<div class="bk-item" data-line="${d.line}" role="button" tabindex="0">
+      <span class="bk-ln">${d.line > 0 ? '第 ' + d.line + ' 行' : '—'}</span>
+      <span class="bk-code">${esc(d.code)}</span>
+      <span class="bk-msg">${esc(d.msg)}</span></div>`;
+  }
+  if (errs.length > 8) list += `<div class="bk-raw">还有 ${errs.length - 8} 处错误…</div>`;
+  box.innerHTML = `<div class="blocked">${ic}
+    <h3>暂时生成不了${kind}</h3>
+    <p class="bk-sub">代码里还有 ${errs.length} 处错误。语义检查通过之后，编译器才会往下生成${kind}。</p>
+    <div class="bk-list">${list}</div>
+    <div class="bk-act"><button class="btn" data-act="diag">打开诊断面板</button></div></div>`;
+  box.querySelectorAll('.bk-item').forEach(el => el.addEventListener('click', () => {
+    const ln = +el.dataset.line;
+    if (ln > 0) jumpTo(ln);
+  }));
+  const b = box.querySelector('[data-act="diag"]');
+  if (b) b.addEventListener('click', () => { setView('diag'); runCheck(); });
+}
+
+/* ═══ 汇编 ═══ */
+async function loadAsm(force) {
+  if (!code.value.trim()) {
+    $('asm-box').innerHTML = '<div class="empty" style="height:auto;padding:40px"><h3>没有代码</h3></div>';
+    return;
+  }
+  if (!dirty && !force && $('asm-box').dataset.loaded === '1') return;
+  $('asm-box').innerHTML = '<div class="empty" style="height:auto;padding:40px"><h3>生成中…</h3></div>';
+  try {
+    const r = await post('/api/asm', {code: code.value});
+    if (!r.ok) {
+      $('asm-box').dataset.loaded = '';
+      await showBlocked($('asm-box'), '汇编', r.error);
+      setState('bad', '汇编生成失败');
+      return;
+    }
+    const lines = r.asm.split('\n');
+    $('asm-box').innerHTML = numbered(lines, hlAsm);
+    $('asm-box').dataset.loaded = '1';
+    const inst = lines.filter(l => /^\s+[a-z]/.test(l) && !/^\s*\./.test(l)).length;
+    $('asm-stat').textContent = `${lines.length} 行 · ${inst} 条指令 · 函数 ${r.funcs.join(', ')}`;
+    setState('ok', '汇编已生成');
+  } catch (e) {
+    $('asm-box').textContent = '生成失败：' + e.message;
+    setState('bad', '汇编生成失败');
+  }
+}
+
+/* ═══ 机器码 ═══ */
+function hlDis(line) {
+  const m = line.match(/^(\s*)([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$/i);
+  if (m) {
+    return `<span class="ds-addr">${m[1]}${esc(m[2])}</span>:  ` +
+      `<span class="ds-bytes">${esc(m[3].trimEnd())}</span>  ` +
+      asmOps(m[4]);
+  }
+  const sym = line.match(/^([0-9a-f]+)\s+<(.*)>:$/i);
+  if (sym) return `<span class="a-l">${esc(line)}</span>`;
+  return `<span class="a-c">${esc(line)}</span>`;
+}
+
+async function loadDisasm(force) {
+  if (!code.value.trim()) {
+    $('dis-box').innerHTML = '<div class="empty" style="height:auto;padding:40px"><h3>没有代码</h3></div>';
+    return;
+  }
+  if (!dirty && !force && $('dis-box').dataset.loaded === '1') return;
+  $('dis-box').innerHTML = '<div class="empty" style="height:auto;padding:40px"><h3>反汇编中…</h3></div>';
+  try {
+    const r = await post('/api/disasm', {code: code.value});
+    if (!r.ok) {
+      $('dis-box').dataset.loaded = '';
+      await showBlocked($('dis-box'), '反汇编', r.error);
+      setState('bad', '反汇编失败');
+      return;
+    }
+    const lines = r.text.split('\n');
+    $('dis-box').innerHTML = lines.map(l =>
+      `<div class="ln"><span class="tx">${hlDis(l)}</span></div>`).join('');
+    $('dis-box').dataset.loaded = '1';
+    const inst = lines.filter(l => /^\s*[0-9a-f]+:\s/.test(l)).length;
+    $('dis-stat').textContent = `${inst} 条机器指令`;
+    setState('ok', '反汇编完成');
+  } catch (e) {
+    $('dis-box').textContent = '失败：' + e.message;
+    setState('bad', '反汇编失败');
+  }
+}
+
+/* ═══ 编译运行 ═══ */
+const STAGE_AT = [0, 240, 560, 880, 1180];   // 各阶段预计开始时刻(ms)
+let rbTimer = 0, rbStart = 0, rbCur = -1;
+
+function rbStages() {
+  return [...$('run-stages').children].filter(n => n.tagName === 'SPAN');
+}
+
+function rbStartBar() {
+  const fill = $('rb-fill'), tm = $('rb-time'), bar = $('runbar');
+  bar.classList.remove('leaving');
+  document.body.classList.add('running');
+  rbStart = performance.now(); rbCur = -1;
+  fill.style.width = '0%'; tm.textContent = '0.0s';
+  rbStages().forEach(s => s.className = '');
+  clearInterval(rbTimer);
+  rbTimer = setInterval(() => {
+    const dt = performance.now() - rbStart;
+    // 没有真实进度回调，用时间曲线逼近：越接近完成走得越慢，最多到 92%
+    const target = dt < 300 ? 20 : dt < 700 ? 46 : dt < 1200 ? 70 : dt < 1900 ? 86 : 92;
+    const now = parseFloat(fill.style.width) || 0;
+    fill.style.width = Math.min(target, now + Math.max(.4, (target - now) * .16)).toFixed(1) + '%';
+    tm.textContent = (dt / 1000).toFixed(1) + 's';
+    let k = 0;
+    while (k + 1 < STAGE_AT.length && dt >= STAGE_AT[k + 1]) k++;
+    if (k !== rbCur) {
+      const st = rbStages();
+      if (rbCur >= 0 && st[rbCur]) st[rbCur].className = 'done';
+      if (st[k]) st[k].className = 'on';
+      rbCur = k;
+    }
+  }, 16);
+}
+
+function rbEndBar(ok, failAt) {
+  clearInterval(rbTimer);
+  const fill = $('rb-fill'), tm = $('rb-time'), bar = $('runbar');
+  const dt = performance.now() - rbStart;
+  fill.style.width = '100%';
+  tm.textContent = (dt / 1000).toFixed(2) + 's';
+  rbStages().forEach((s, i) => {
+    if (!ok) s.className = i === (failAt >= 0 ? failAt : Math.max(rbCur, 0)) ? 'bad'
+                         : (i < (failAt >= 0 ? failAt : rbCur) ? 'done' : '');
+    else s.className = 'done';
+  });
+  setTimeout(() => {
+    bar.classList.add('leaving');
+    setTimeout(() => { document.body.classList.remove('running'); bar.classList.remove('leaving'); }, 240);
+  }, 420);
+}
+
+/* 输出逐行淡入（行数多就不逐行动画，免得卡） */
+function termHtml(txt) {
+  const lines = String(txt).split('\n');
+  const anim = lines.length <= 60 ? lines.length : 0;
+  return lines.map((l, i) => i < anim
+    ? `<span class="tl" style="animation-delay:${i * 16}ms">${esc(l) || ' '}</span>`
+    : esc(l)).join('\n');
+}
+
 async function runProgram() {
   const src = code.value;
   if (!src.trim()) { setState('', '代码是空的'); return; }
-  document.body.classList.remove('ir-mode');
-  document.body.classList.add('run-mode');
-  $('name-out').textContent = '运行结果';
+  setView('run');
+  const btn = $('btn-run');
+  if (btn.classList.contains('busy')) return;
+  btn.classList.add('busy'); btn.querySelector('.bt').textContent = '运行中';
+
   const outBox = $('run-out');
-  outBox.innerHTML = `<div class="empty" style="height:auto;padding:30px">
-    <h3>编译运行中…</h3></div>`;
+  outBox.innerHTML = `<div class="empty" style="min-height:200px">
+    <div class="glyph">${ICON.info}</div>
+    <h3>编译运行中…</h3><p>csub → x86-64 汇编 → gcc 汇编链接 → 执行</p></div>`;
   setState('busy', '编译运行中…');
-  const stdinData = $('run-stdin').value;
+  rbStartBar();
+  const t0 = performance.now();
   try {
-    const r = await post('/api/run', {code: src, stdin: stdinData});
-    // 先显示诊断（编译前的检查结果）
-    if (r.diags && r.diags.length) renderDiagsOnly(r.diags);
-    const cls = r.ok ? 'ok' : 'bad';
+    const r = await post('/api/run', {code: src, stdin: $('run-stdin').value});
+    const ms = Math.round(performance.now() - t0);
+    if (r.diags && r.diags.length) {
+      errLines.clear(); warnLines.clear();
+      for (const d of r.diags) {
+        if (d.line > 0) (d.level === 'error' ? errLines : warnLines).add(d.line);
+      }
+      curLine = 0; renderGutter(); updateCaret();
+    }
+    const failAt = {semantic: 0, codegen: 1, build: 3, run: 4}[r.stage];
+    rbEndBar(!!r.ok, failAt === undefined ? -1 : failAt);
     const stageTxt = {semantic: '语义检查未通过', codegen: '代码生成失败',
-                      build: '汇编/链接失败', run: '运行完成'}[r.stage] || r.stage;
+                      build: '汇编 / 链接失败', run: '运行完成'}[r.stage] || r.stage;
     let html = `<div class="run-box">
       <div class="rb-head">
-        <span class="${r.ok ? 'st-ok' : 'st-bad'}">${r.ok ? '●' : '×'} ${stageTxt}</span>
-        <span style="margin-left:auto">${r.exit !== null && r.exit !== undefined
-          ? '退出码 ' + r.exit : ''}</span>
+        <span class="dots"><i></i><i></i><i></i></span>
+        <span class="${r.ok ? 'st-ok' : 'st-bad'}">${r.ok ? '● ' : '✕ '}${stageTxt}</span>
+        <span class="rt">${r.exit !== null && r.exit !== undefined
+          ? 'exit ' + r.exit + ' · ' : ''}${ms} ms</span>
       </div>
-      <pre id="run-stdout">${esc(r.stdout || '（无输出）')}</pre>` +
-      (r.stderr ? `<pre id="run-stderr">${esc(r.stderr)}</pre>` : '') +
+      <pre id="run-stdout">${termHtml(r.stdout || '（无输出）')}</pre>` +
+      (r.stderr
+        ? `<div class="term-cap">STDERR</div><pre id="run-stderr">${termHtml(r.stderr)}</pre>`
+        : '') +
       `</div>`;
     outBox.innerHTML = html;
-    setState(r.ok ? 'ok' : 'bad',
-             r.ok ? '运行完成' : stageTxt);
+    const box = outBox.querySelector('.run-box');
+    if (box) { box.classList.add('flash'); setTimeout(() => box.classList.remove('flash'), 900); }
+    setState(r.ok ? 'ok' : 'bad', r.ok ? '运行完成' : stageTxt);
   } catch (e) {
+    rbEndBar(false, -1);
     outBox.innerHTML = `<div class="run-box">
-      <div class="rb-head"><span class="st-bad">× 请求失败</span></div>
+      <div class="rb-head"><span class="dots"><i></i><i></i><i></i></span>
+        <span class="st-bad">✕ 请求失败</span></div>
       <pre id="run-stderr">${esc(e.message)}</pre></div>`;
     setState('bad', '请求失败');
+  } finally {
+    btn.classList.remove('busy'); btn.querySelector('.bt').textContent = '运行';
   }
-}
-function renderDiagsOnly(ds) {
-  // 运行前把诊断也亮出来（不动主诊断面板）
-  const nE = ds.filter(d => d.level === 'error').length;
-  errLines.clear(); warnLines.clear();
-  for (const d of ds) {
-    if (d.line > 0) {
-      if (d.level === 'error') errLines.add(d.line);
-      else warnLines.add(d.line);
-    }
-  }
-  renderGutter();
 }
 
 /* ═══ 按钮 ═══ */
-$('btn-check').onclick = () => {
-  document.body.classList.remove('ir-mode');
-  document.body.classList.remove('run-mode');
-  $('name-out').textContent = '诊断';
-  runCheck();
-};
-$('btn-ir').onclick = showIr;
+$('btn-check').onclick = runCheck;
+$('btn-asm').onclick = () => setView('asm');
 $('btn-run').onclick = runProgram;
 $('btn-sample').onclick = () => {
   code.value = SAMPLE;
-  document.body.classList.remove('ir-mode');
-  document.body.classList.remove('run-mode');
-  $('name-out').textContent = '诊断';
-  errLines.clear(); warnLines.clear();
-  renderGutter(); refreshMeta(); renderHighlight();
+  errLines.clear(); warnLines.clear(); markDirty();
+  curLine = 0; renderGutter(); refreshMeta(); renderHighlight(); updateCaret();
   runCheck();
 };
 $('btn-clear').onclick = () => {
   code.value = '';
-  document.body.classList.remove('ir-mode');
-  document.body.classList.remove('run-mode');
-  $('name-out').textContent = '诊断';
-  errLines.clear(); warnLines.clear();
-  renderGutter(); refreshMeta(); renderHighlight();
+  errLines.clear(); warnLines.clear(); markDirty();
+  curLine = 0; renderGutter(); refreshMeta(); renderHighlight(); updateCaret();
+  setView('diag');
   out.innerHTML = `<div class="empty">
-    <div class="glyph"><svg viewBox="0 0 24 24">
-      <path d="M12 9v4M12 17h.01"/>
-      <path d="M10.3 3.9L2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>
-    </svg></div><h3>等待检查</h3>
-    <p>把代码贴进左边，按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>。</p></div>`;
-  $('meta-out').textContent = '';
+    <div class="glyph">${ICON.info}</div>
+    <h3>等待检查</h3>
+    <p>把代码贴进左侧，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>。</p></div>`;
+  $('tab-diag-cnt').textContent = '';
   $('f-count').textContent = '—';
-  $('lamp-out').className = 'lamp';
   setState('', '就绪');
   code.focus();
 };
@@ -1682,7 +1610,7 @@ document.addEventListener('keydown', e => {
   }
 });
 
-renderGutter(); refreshMeta(); renderHighlight(); code.focus();
+renderGutter(); refreshMeta(); renderHighlight(); updateCaret(); code.focus();
 </script>
 </body>
 </html>
@@ -1706,6 +1634,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             self._send(200, PAGE, "text/html; charset=utf-8")
+        elif self.path.startswith("/cm/"):
+            # 编辑器静态资源，只认 cm/ 目录下的单层文件名
+            name = self.path[4:].split("?")[0]
+            if name != os.path.basename(name):
+                self._send(404, "not found", "text/plain; charset=utf-8")
+                return
+            try:
+                with open(os.path.join(CM_DIR, name), "rb") as f:
+                    body = f.read()
+            except OSError:
+                self._send(404, "not found", "text/plain; charset=utf-8")
+                return
+            ctype = ("text/css; charset=utf-8" if name.endswith(".css")
+                     else "application/javascript; charset=utf-8")
+            self._send(200, body, ctype)
         elif self.path == "/api/ping":
             self._send(200, json.dumps({"ok": True}),
                        "application/json; charset=utf-8")
@@ -1738,6 +1681,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = check_text(src)
             elif self.path == "/api/ir":
                 result = {"ir": get_ir(src)}
+            elif self.path == "/api/asm":
+                result = get_asm(src)
+            elif self.path == "/api/disasm":
+                result = get_disasm(src)
             elif self.path == "/api/run":
                 stdin_data = payload.get("stdin") or ""
                 result = run_code(src, stdin_data)
