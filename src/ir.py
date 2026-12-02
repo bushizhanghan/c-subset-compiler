@@ -20,7 +20,7 @@ from parser import (
     Program, FuncDef, VarDecl, Block, If, While, For, Return, Break,
     Continue, ExprStmt, Num, Str, Ident, BinOp, UnOp, Assign, Call,
     Index, Member, DeclGroup, DoWhile, Switch, Case, Label, Goto,
-    Ternary, InitList,
+    Ternary, InitList, StructDef, Type,
 )
 
 
@@ -93,6 +93,22 @@ def _is_char_array(vtype):
         getattr(vtype, "array", None) is not None
 
 
+def _is_struct_type(vtype):
+    """这个类型是不是结构体（成员数在 dims 里，parser 的表示法）。
+
+    parser 对 struct 类型的表示：base="struct Point"，
+    成员个数挂 vtype.dims。整体赋值 q = p 必须知道宽度，
+    标量 mov 只拷 4 字节（实测 struct Point q=p 只拷了 x，
+    y 读出来是垃圾）。
+    """
+    if vtype is None:
+        return False
+    base = getattr(vtype, "base", "") or ""
+    if not base.startswith("struct"):
+        return False
+    return True
+
+
 def _array_total(vtype):
     """数组元素总数（所有维度乘积）。"""
     dims = getattr(vtype, "dims", None) or []
@@ -110,6 +126,20 @@ def _array_total(vtype):
     return int(a) if a else 0
 
 
+def _is_array(vtype):
+    """是否数组（struct 数组元素类型判别用）。"""
+    return bool(getattr(vtype, "dims", None)) or \
+        getattr(vtype, "array", None) is not None
+
+
+def _elem_type_of(vtype):
+    """数组去掉一层后的元素类型（struct 数组元素 = struct）。"""
+    dims = list(getattr(vtype, "dims", None) or [])
+    rest = dims[1:]
+    return Type(base=vtype.base, ptr=getattr(vtype, "ptr", 0),
+                dims=rest, array=(rest[0] if rest else None))
+
+
 class IRGen:
     def __init__(self):
         self.code: list[Instr] = []
@@ -124,6 +154,18 @@ class IRGen:
         self.loop_stack = []
         # 临时变量 -> 常量文本，用于给 switch 的 case 标签起可读名字
         self.const_text = {}
+        # 枚举成员名 -> 整数值。不带它，c = GREEN 原样透传成悬空名，
+        # 全局初始化报"初值不是整数常量"（实测 enum_switch）。
+        self.enum_values: dict = {}
+        # 局部变量 -> vtype。struct 整体赋值（q = p）要按宽度
+        # 拷贝，标量 mov 只拷 4 字节（实测 struct Point 只拷了 x）。
+        self.vtypes: dict = {}
+        # 当前函数名：static 局部变量改写成 fn.static.name，
+        # 需要知道自己在哪个函数里。
+        self.cur_func = ""
+        # static 局部变量名 -> 改写后的全局名（fn.static.name）。
+        # gen_expr/gen_stmt 里对 Ident 名字查这个表实现引用改写。
+        self.static_map: dict = {}
 
     def newtmp(self):
         self.tmp += 1
@@ -138,6 +180,20 @@ class IRGen:
 
     # ---- 顶层 ----
     def gen_program(self, prog: Program):
+        # 枚举常量表先挂上：任何表达式生成都可能用到
+        self.enum_values = dict(getattr(prog, "enum_values", {}) or {})
+        # 结构体成员名表（按声明顺序）：struct 初始化列表
+        # {3, 4} 要按位置映射到成员名 x/y。
+        self._struct_members = {}
+        for d in prog.decls:
+            if isinstance(d, StructDef):
+                tag = getattr(d, "tag", "") or ""
+                names = [mname for _, mname in
+                         (getattr(d, "members", None) or [])]
+                if tag:
+                    self._struct_members[tag] = names
+                for alias, _ty in (getattr(d, "typedefs", None) or []):
+                    self._struct_members[alias] = names
         # 全局变量必须先进 IR：否则后端看不到初始化处，
         # 函数里引用全局变量时会去读一块未初始化的栈内存。
         # 早期版本只遍历函数，全局声明整个丢掉，
@@ -146,10 +202,12 @@ class IRGen:
             if isinstance(d, VarDecl):
                 self.emit("label", extra=f"global {d.name}")
                 self.gen_vardecl(d)
+                self.emit("label", extra=f"end global {d.name}")
             elif isinstance(d, DeclGroup):
                 for vd in d.decls:
                     self.emit("label", extra=f"global {vd.name}")
                     self.gen_vardecl(vd)
+                    self.emit("label", extra=f"end global {vd.name}")
         for d in prog.decls:
             if isinstance(d, FuncDef) and d.body is not None:
                 # 形参的维度也要登记：int f(int a[][3]) 的 a 退化成
@@ -163,7 +221,9 @@ class IRGen:
                         if pn and pd:
                             self.dims[pn] = list(pd)
                 self.emit("label", extra=f"func {d.name}")
+                self.cur_func = d.name
                 self.gen_block(d.body, new_scope=False)
+                self.cur_func = None
                 self.emit("label", extra=f"end func {d.name}")
         return self.code
 
@@ -316,6 +376,14 @@ class IRGen:
         self.loop_stack.pop()
         self.emit("label", extra=lend)
     def gen_vardecl(self, vd: VarDecl):
+        # static 局部：改写成全局名，初始化提升到全局段。
+        # 必须在任何其他处理之前（dims/vtypes 登记也要用新名，
+        # 否则函数体里引用的还是栈名）。
+        if getattr(vd.vtype, "storage", "") == "static" \
+                and self.cur_func and self.cur_func not in (
+                    "global",):
+            self._static_name(vd)
+            return
         # 记录数组维度，供嵌套下标拍平用。
         # 防御：函数指针数组 int (*ops[2])(int,int) 的 dims 可能是
         # 标量而非 list（parser 对函数指针维度的表示不同），
@@ -327,6 +395,56 @@ class IRGen:
             dims = None
         if dims and len(dims) > 1:
             self.dims[vd.name] = list(dims)
+        # 登记类型，struct 整体赋值用
+        if vd.vtype is not None:
+            self.vtypes[vd.name] = vd.vtype
+        # struct 初始化列表：struct Point p = {3, 4};
+        # 走通用路径会变成 store p[0]=3 —— 后端不认（p 不是数组）。
+        # 改成：把扁平值按成员偏移 setmem 写入。
+        # struct 数组 struct Stu a[2]={{..},{..}} 是"元素为 struct 的
+        # 数组"：vtype 同时满足 _is_struct_type 和 _is_array，
+        # 必须先判数组，按元素分组、基址带下标（extra="a[0]"）。
+        if isinstance(vd.init, InitList) and _is_array(vd.vtype) \
+                and _is_struct_type(vd.vtype):
+            elem_ty = _elem_type_of(vd.vtype)
+            tag = (getattr(elem_ty, "base", "") or "").replace(
+                "struct ", "")
+            member_names = self._struct_members.get(tag, [])
+            for ei, item in enumerate(vd.init.items):
+                vals = item.items if isinstance(item, InitList) else [item]
+                for k, v in enumerate(vals):
+                    mname = member_names[k] if k < len(member_names) \
+                        else str(k)
+                    self.emit("setmem", a1=self.gen_expr(v), a2=mname,
+                              extra=f"{vd.name}[{ei}]", line=vd.line)
+            return
+        if isinstance(vd.init, InitList) and _is_struct_type(vd.vtype):
+            flat = []
+
+            def flatten(items):
+                for it in items:
+                    if isinstance(it, InitList):
+                        flatten(it.items)
+                    else:
+                        flat.append(self.gen_expr(it))
+            flatten(vd.init.items)
+            # 成员名顺序 = 声明顺序；个数记录在 vtype.dims
+            # （parser 的表示法，见 _is_struct_type 注释）
+            n_members = getattr(vd.vtype, "dims", None)
+            try:
+                n_members = int(n_members)
+            except (TypeError, ValueError):
+                n_members = len(flat)
+            member_names = self._struct_members.get(
+                (vd.vtype.base or "").replace("struct ", ""), [])
+            if not member_names:
+                member_names = [str(k) for k in range(len(flat))]
+            for k, v in enumerate(flat):
+                mname = member_names[k] if k < len(member_names) \
+                    else str(k)
+                self.emit("setmem", a1=v, a2=mname, extra=vd.name,
+                          line=vd.line)
+            return
         # 初始化列表：int a[3] = {1,2,3};
         # 必须逐元素 store 到数组里，且 store 的目标要带上数组名。
         # 早期版本走通用路径，InitList 落到兜底 return "?"，
@@ -360,6 +478,16 @@ class IRGen:
             for idx, v in enumerate(flat):
                 self.emit("store", a1=str(idx), a2=v, extra=vd.name,
                           line=vd.line)
+            # C 语义：int a[5]={1,2} 剩余元素补零。
+            # 早期只写显式元素，a[2..4] 是未初始化栈，
+            # 读出来随机（实测 rowsum[3]={0} 的 rowsum[1] 每次运行
+            # 都不同，matrix_row_ops 三行全错）。gcc 对照打 0。
+            if total > len(flat):
+                pad = self.newtmp()
+                self.emit("=", dst=pad, a1="0", line=vd.line)
+                for idx in range(len(flat), total):
+                    self.emit("store", a1=str(idx), a2=pad,
+                              extra=vd.name, line=vd.line)
             return
         # char s[6] = "hello"; 字符串初始化字符数组。
         # 早期走通用路径生成 `s = "hello"`（把字符串当值赋给数组名），
@@ -387,8 +515,58 @@ class IRGen:
                       line=vd.line)
             return
         if vd.init is not None:
+            # struct 指针初始化 struct P *q = &p：vtype 是指针，
+            # _is_struct_type 只看 base 前缀会把它误判成 struct
+            # 标量（base="struct P" + ptr=1），把指针赋值变成
+            # structcopy 20 字节块拷（实测 conformance 结构体指针
+            # 全挂）。指针就是普通赋值 = 。
+            if _is_struct_type(vd.vtype) \
+                    and not getattr(vd.vtype, "ptr", 0):
+                if isinstance(vd.init, Ident):
+                    saddr = self.newtmp()
+                    self.emit("structref", dst=saddr,
+                              a1=self.static_map.get(
+                                  vd.init.name, vd.init.name),
+                              line=vd.line)
+                elif isinstance(vd.init, Index) and \
+                        isinstance(vd.init.base, Ident):
+                    j_idx = self.gen_expr(vd.init.idx)
+                    saddr = self.newtmp()
+                    self.emit("addrof", dst=saddr,
+                              a1=self.static_map.get(
+                                  vd.init.base.name, vd.init.base.name),
+                              a2=j_idx, line=vd.line)
+                else:
+                    # 其他表达式（函数返回 struct 等）：值已在
+                    # gen_expr 里算成临时量（ptr_names 一员），
+                    # 直接 structcopy。
+                    saddr = self.gen_expr(vd.init)
+                self.emit("structcopy", dst=vd.name, a1=saddr,
+                          line=vd.line)
+                return
             v = self.gen_expr(vd.init)
             self.emit("=", dst=vd.name, a1=v, line=vd.line)
+
+    def _static_name(self, vd: VarDecl):
+        """static 局部变量的全局名：fn.static.name。
+
+        C 语义：static 局部在 .data/.bss，生命周期是整个程序，
+        初始化只做一次（进入函数不再重置）。IR 早前把它当普通
+        局部，每次进函数重新 `n = 0`，计数器永远是 1
+        （实测 static_local：gcc 打 3 2 1，csub 打 1 1 1）。
+        改写成全局名后走 gen_global_data 机制；函数内所有引用
+        也要跟着改名（gen_expr/gen_stmt 里的 name 都过
+        _rename_static 查表）。
+        """
+        mangled = f"{self.cur_func}_static_{vd.name}"
+        self.static_map[vd.name] = mangled
+        # 全局段初始化（只做一次）
+        self.emit("label", extra=f"global {mangled}")
+        if vd.init is not None:
+            v = self.gen_expr(vd.init)
+            self.emit("=", dst=mangled, a1=v, line=vd.line)
+        self.emit("label", extra=f"end global {mangled}")
+        self.vtypes[mangled] = vd.vtype
 
     # ---- 表达式 ----
 
@@ -453,7 +631,12 @@ class IRGen:
             return f'"{e.value}"'
 
         if isinstance(e, Ident):
-            return e.name
+            # 枚举成员在使用处就是 int 常量（C 语义：enum 常量
+            # 与字面量同类）。折成数字后端才认识。
+            if e.name in self.enum_values:
+                return str(self.enum_values[e.name])
+            # static 局部：引用一律用改写后的全局名
+            return self.static_map.get(e.name, e.name)
 
         if isinstance(e, BinOp):
             # 逗号表达式：for(i=0, j=10; ...) 的初始化就是逗号。
@@ -491,9 +674,14 @@ class IRGen:
                     self.emit("=", dst=res, a1="0", line=e.line)
                     self.emit("label", extra=ldone, line=e.line)
                 else:
-                    # || 左为真 -> 直接出 1；否则右值归一
+                    # || 左为真 -> 直接出 1；左假才算右边并归一。
+                    # 跳转必须是 ifTrue（左真跳 lok 设 1）：
+                    # 早期误用 if（=ifFalse），左假跳 lok 得 1、
+                    # 左真落下去算右边 —— 极性整个颠倒
+                    # （实测 0||0 得 1、3||0 得 0，my_atoi 的
+                    # `*s=='-'||*s=='+'` 恒为真/恒为假错乱）。
                     lok = self.newlabel()
-                    self.emit("if", a1=l, extra=lok, line=e.line)
+                    self.emit("ifTrue", a1=l, extra=lok, line=e.line)
                     r = self.gen_expr(e.right)
                     self.emit("!=", dst=rzero, a1=r, a2="0", line=e.line)
                     self.emit("=", dst=res, a1=rzero, line=e.line)
@@ -519,7 +707,7 @@ class IRGen:
                 is_post = e.op.startswith("post")
                 operand = e.operand
                 if isinstance(operand, Ident):
-                    tgt = operand.name
+                    tgt = self.static_map.get(operand.name, operand.name)
                 else:
                     tgt = None
                 cur = self.gen_expr(operand)
@@ -639,9 +827,61 @@ class IRGen:
                 v = self.gen_expr(e.value)
 
             if isinstance(e.target, Ident):
-                self.emit("=", dst=e.target.name, a1=v, line=e.line)
-                return e.target.name
+                # struct 整体赋值 q = p：按宽度逐字拷贝。
+                # 标量路径只拷 4 字节，struct Point 的 y 丢了
+                # （实测 struct_value_copy：q.y 读出垃圾）。
+                tgt = self.static_map.get(e.target.name, e.target.name)
+                tgt_ty = self.vtypes.get(e.target.name)
+                src_ty = None
+                if isinstance(e.value, Ident):
+                    src_ty = self.vtypes.get(e.value.name)
+                if (_is_struct_type(tgt_ty)
+                        and _is_struct_type(src_ty or tgt_ty)):
+                    self.emit("structcopy", dst=tgt, a1=v,
+                              line=e.line)
+                    return tgt
+                self.emit("=", dst=tgt, a1=v, line=e.line)
+                return tgt
             if isinstance(e.target, Index):
+                # struct 数组元素整体赋值 a[0] = a[1]：
+                # _flatten_index 只服务标量数组（拍平 a[i*d1+j]），
+                # struct 数组元素是 20 字节的块，必须走 structcopy。
+                # 早期掉进 store 标量路径只写 4 字节，name[16] 只拷
+                # 前 4 字节，后半截留栈垃圾（实测 struct_sort 交换后
+                # 名字乱码）。先判断元素是不是 struct。
+                ty = self.vtypes.get(e.target.base.name) \
+                    if isinstance(e.target.base, Ident) else None
+                elem_ty = _elem_type_of(ty) if ty is not None else None
+                if _is_struct_type(elem_ty):
+                    # dst 侧：元素地址 = addrof(a, i)
+                    i_idx = self.gen_expr(e.target.idx)
+                    daddr = self.newtmp()
+                    self.emit("addrof", dst=daddr, a1=e.target.base.name,
+                              a2=i_idx, line=e.line)
+                    # src 侧。struct 标量变量 t 的地址不能走
+                    # gen_expr(Ident)（那是 load 值不是地址），
+                    # 也不能 addrof(t,0)（t 不是数组，codegen 报
+                    # "对非数组取元素地址"）。struct 变量的地址
+                    # = 槽地址：IR 发 structref 指令，codegen
+                    # 按 lea_base 语义取地址。
+                    if isinstance(e.value, Ident):
+                        saddr = self.newtmp()
+                        self.emit("structref", dst=saddr,
+                                  a1=self.static_map.get(
+                                      e.value.name, e.value.name),
+                                  line=e.line)
+                    elif isinstance(e.value, Index) and \
+                            isinstance(e.value.base, Ident):
+                        j_idx = self.gen_expr(e.value.idx)
+                        saddr = self.newtmp()
+                        self.emit("addrof", dst=saddr,
+                                  a1=e.value.base.name,
+                                  a2=j_idx, line=e.line)
+                    else:
+                        saddr = v
+                    self.emit("structcopy", dst=daddr, a1=saddr,
+                              line=e.line)
+                    return v
                 # 多维数组 a[i][j] = v：拍平成 a[i*d1+j] 再 store
                 flat = self._flatten_index(e.target)
                 if flat is not None:
@@ -671,7 +911,14 @@ class IRGen:
             return v
 
         if isinstance(e, Call):
-            args = [self.gen_expr(a) for a in e.args]
+            # 实参求值顺序：gcc（Windows x64 ABI，实测 16.1.0 MinGW
+            # `printf("%d %d %d", counter(), counter(), counter())`
+            # 打 3 2 1）从右往左求值。C 标准不定序，但教学编译器
+            # 以 gcc 为 ground truth，对照测试必须一致——
+            # 早期从左往右求值，static_local 用例打 1 2 3 而 gcc 打
+            # 3 2 1。副作用实参（自增/函数调用）顺序直接可见。
+            args = [self.gen_expr(a) for a in reversed(e.args)]
+            args.reverse()
             # 被调目标：普通函数名，或表达式（函数指针数组元素
             # ops[0]、指针解引用 (*fp)）。后者必须先求值成临时量，
             # 早期直接给 "?"，codegen 生成非法调用（实测

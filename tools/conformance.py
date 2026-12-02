@@ -645,13 +645,20 @@ def run_gcc(src, stdin_data):
         p = subprocess.run([exe], input=inp, capture_output=True, timeout=30)
         out = p.stdout.decode("utf-8", "replace")
         code = p.returncode & 0xFF
-        # 清理
+        # 清理。exe 句柄在 Windows 上有延迟释放：刚跑完就删
+        # 会 PermissionError，删不掉就留给系统临时目录自己清。
+        # rmdir 要求目录空——删不干净的文件留下来目录就非空，
+        # 直接炸 OSError WinError 145（实测第 3 个用例必炸）。
+        # 收敛：尽力删，删不掉忽略，目录留给 %TEMP% 生命周期。
         for f in (c, exe):
             try:
                 os.remove(f)
             except OSError:
                 pass
-        os.rmdir(d)
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
         return (out, code), None
     except subprocess.TimeoutExpired:
         return None, "gcc 程序超时"

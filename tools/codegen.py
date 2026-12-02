@@ -158,6 +158,15 @@ def _elem_size(ty):
             for d in dims:
                 n *= int(d)
             return n * _scalar_size(getattr(ty, "base", ""))
+        # struct 数组 struct Stu a[4]：元素是结构体（20 字节），
+        # 不是标量 4 字节。早期 &a[i] 用 4 当步长，
+        # a[1] 的地址算成 base+4（和 a[0] 重叠），
+        # structcopy 全拷错位（实测交换后 name 乱码）。
+        # collect_structs 是模块级函数但需要 prog——这里只有 ty，
+        # 用 base 名从 FuncGen 的 structs 表查（gen 时已设置）。
+        # _elem_size 是模块函数拿不到 self，改由调用方（gen_addrof
+        # 等）在调用前把 struct 数组的步长算好；这里退化：查不到
+        # 布局就回退标量宽（与旧行为一致，至少不崩）。
         return 8 if ptr > 1 else _scalar_size(getattr(ty, "base", ""))
     if ptr == 0:
         return _scalar_size(getattr(ty, "base", ""))
@@ -175,9 +184,40 @@ def collect_types(prog):
     同时返回全局变量名集合：`ir.py` 顶层只遍历函数，全局声明不进 IR，
     所以函数里一旦引用全局变量，后端就找不到初始化处——
     必须显式拒绝，否则会读到未初始化的栈槽（静默算错）。
+
+    static 局部变量被 ir.py 改写成 fn.static.name 的全局名，
+    这里把改写名也登记进 types/globals_（ty 沿用原声明），
+    gen_global_data 和 FuncGen 才认识它们。
     """
     types = {}
     globals_ = set()
+    static_syms = {}
+
+    def walk_fn_statics(fname, s):
+        """收 static 局部：改写名 -> 原类型。"""
+        if isinstance(s, (VarDecl, DeclGroup)):
+            decls = s.decls if isinstance(s, DeclGroup) else [s]
+            for vd in decls:
+                if getattr(vd, "name", None) and vd.vtype is not None \
+                        and getattr(vd.vtype, "storage", "") == "static":
+                    static_syms[f"{fname}_static_{vd.name}"] = vd.vtype
+        elif isinstance(s, Block):
+            for x in s.stmts:
+                walk_fn_statics(fname, x)
+        elif isinstance(s, If):
+            walk_fn_statics(fname, s.then)
+            if s.els is not None:
+                walk_fn_statics(fname, s.els)
+        elif isinstance(s, (While, DoWhile)):
+            walk_fn_statics(fname, s.body)
+        elif isinstance(s, For):
+            for part in (s.init, s.body):
+                if part is not None:
+                    walk_fn_statics(fname, part)
+        elif isinstance(s, Switch) and s.body is not None:
+            walk_fn_statics(fname, s.body)
+        elif isinstance(s, Case) and s.stmt is not None:
+            walk_fn_statics(fname, s.stmt)
 
     def walk_stmt(s):
         if isinstance(s, (VarDecl, DeclGroup)):
@@ -215,6 +255,7 @@ def collect_types(prog):
             locals_before = dict(types)
             if d.body is not None:
                 walk_stmt(d.body)
+                walk_fn_statics(d.name, d.body)
             for p in d.params:
                 # 解析器把参数存成 (Type, name) 二元组
                 if isinstance(p, (tuple, list)) and len(p) == 2:
@@ -235,6 +276,10 @@ def collect_types(prog):
             for vd in decls:
                 if getattr(vd, "name", None):
                     globals_.add(vd.name)
+    # static 局部（改写名）补进全局表
+    for mangled, ty in static_syms.items():
+        types[mangled] = ty
+        globals_.add(mangled)
     return types, globals_
 
 
@@ -254,19 +299,36 @@ def collect_structs(prog):
         members = getattr(sd, "members", None) or []
         off = 0
         table = {}
+        # 本身是数组的成员名集合：p.name 在 C 里退化成首地址，
+        # getmem 必须返回地址而不是读值（printf %s 传 4 字节
+        # 会打出空串，实测 struct_sort）。
+        arr_mem = set()
+        if getattr(sd, "is_union", False):
+            size_all = 0
+            for mty, mname in members:
+                size = _type_size(mty)
+                table[mname] = (0, size, getattr(mty, "ptr", 0) > 0)
+                if _is_array(mty):
+                    arr_mem.add(mname)
+                size_all = max(size_all, size)
+            return {"members": table, "size": size_all,
+                    "array_members": arr_mem}
         for mty, mname in members:
             size = _type_size(mty)
             table[mname] = (off, size, getattr(mty, "ptr", 0) > 0)
+            if _is_array(mty):
+                arr_mem.add(mname)
             off += size
-        return table, off
+        return {"members": table, "size": off,
+                "array_members": arr_mem}
 
     def walk_decls(items):
         for d in items:
             if isinstance(d, StructDef):
                 tag = getattr(d, "tag", "") or ""
                 if tag:
-                    table, total = layout(d)
-                    structs[tag] = {"members": table, "size": total}
+                    lay = layout(d)
+                    structs[tag] = lay
                 # 匿名结构体的 typedef：typedef struct { int r; } Pos;
                 # 没有 tag，成员布局只能挂在别名上。
                 # 早期只登记 tag，于是 Pos p; p.r=1 报
@@ -274,12 +336,10 @@ def collect_structs(prog):
                 for alias, ty in (getattr(d, "typedefs", None) or []):
                     if getattr(ty, "ptr", 0):
                         continue            # 指针别名不是结构体本身
-                    table, total = layout(d)
-                    structs[alias] = {"members": table, "size": total}
+                    lay = layout(d)
+                    structs[alias] = lay
                     if tag:
-                        structs.setdefault("struct " + tag,
-                                           {"members": table,
-                                            "size": total})
+                        structs.setdefault("struct " + tag, lay)
             elif isinstance(d, DeclGroup):
                 walk_decls(d.decls)
 
@@ -1033,6 +1093,9 @@ class FuncGen:
         if op == "setmem":
             self.gen_setmem(ins)
             return
+        if op == "structcopy":
+            self.gen_structcopy(ins)
+            return
 
         if op == "addr":
             off = self.slot(ins.a1)
@@ -1053,6 +1116,21 @@ class FuncGen:
 
         if op == "addrof":
             self.gen_addrof(ins)
+            return
+
+        if op == "structref":
+            # struct 标量变量的地址（structcopy 的源侧：
+            # a[1] = t 里 t 是 struct 变量）。addrof 只认
+            # 数组/指针，struct 变量的地址就是它的槽地址。
+            self.lea_base("rdx", ins.a1)
+            off = self.slot(ins.dst)
+            self.line(f"mov QWORD PTR [rbp-{off}], rdx")
+            self.ptr_names.add(ins.dst)
+            # 宽度信息：structcopy 从 struct_ptr_of 查 size
+            dty = self.ty_of(ins.a1)
+            lay, _ = self._struct_layout_of_type(dty)
+            if lay is not None:
+                self.struct_ptr_of[ins.dst] = lay
             return
 
         if op == "deref":
@@ -1394,6 +1472,17 @@ class FuncGen:
             self._fconst_data.append((label, float(text)))
         return self._fconst_pool[text]
 
+    def _unescape_str(self, arg):
+        """反转 IR 生成时字符串字面量的转义，返回正文（无引号）。
+
+        IR 侧把 \n 写成 \\n 之类的形式；struct 数组初始化里
+        char 成员逐字节写（gen_setmem）也要同一套解码。
+        """
+        body = arg[1:-1]
+        body = body.replace('\\n', '\n').replace('\\t', '\t')
+        body = body.replace('\\"', '"').replace('\\\\', '\\')
+        return body
+
     def _intern_string(self, arg):
         """把 IR 参数里的字符串字面量提取到 .rdata，返回标签名。
 
@@ -1404,10 +1493,7 @@ class FuncGen:
         """
         if len(arg) < 2 or arg[0] != '"' or arg[-1] != '"':
             return arg
-        body = arg[1:-1]
-        # 反转 IR 生成时的转义：IR 侧把 \n 写成 \\n 之类的形式
-        body = body.replace('\\n', '\n').replace('\\t', '\t')
-        body = body.replace('\\"', '"').replace('\\\\', '\\')
+        body = self._unescape_str(arg)
         if body not in self._str_pool:
             label = f"_str_{len(self._str_pool)}"
             self._str_pool[body] = label
@@ -1422,6 +1508,19 @@ class FuncGen:
         # 结构体数组元素取址得到的临时量：它本身就是地址
         if name in self.struct_ptr_of:
             return self.struct_ptr_of[name], True
+        # struct 数组初始化的下标基址（extra="a[0]"）：
+        # 名字不是符号表里的变量，_struct_of 会查不到。
+        m = re.match(r"^([\w.]+)\[(\d+)\]$", name or "")
+        if m:
+            base, idx = m.group(1), int(m.group(2))
+            ty = self.ty_of(base)
+            if ty is not None and _is_array(ty):
+                ety = _elem_type_of(ty)
+                lay, _d = self._struct_layout_of_type(ety)
+                if lay is not None:
+                    # 结构体数组元素：把 (基址, 元素序号) 记下来，
+                    # caller 用 struct_base_with_index 生成地址。
+                    return ("@arrayelem", (base, idx)), False
         return self._struct_layout_of_type(self.ty_of(name))
 
     def _struct_layout_of_type(self, ty):
@@ -1461,6 +1560,18 @@ class FuncGen:
         else:
             # p.x：p 本身在栈上，取它的地址
             self.lea_base("rdx", basename)
+        # 成员本身是数组（struct Stu 的 char name[16]）：
+        # C 语义 p.name 退化成首地址（printf %s 要指针）。
+        # 早期按标量读 4 字节，"ccc" 被当 int 传给 %s ——
+        # 打印空串（实测 struct_sort）。返回成员地址并标记
+        # 临时量为指针，调用处才用 64 位寄存器传参。
+        amembers = getattr(lay, "get", lambda _k: None)("array_members")
+        if amembers and memname in amembers:
+            self.line(f"lea rax, [rdx+{off}]")
+            off_slot = self.slot(ins.dst)
+            self.line(f"mov QWORD PTR [rbp-{off_slot}], rax")
+            self.ptr_names.add(ins.dst)
+            return
         if size == 1:
             self.line(f"movzx eax, BYTE PTR [rdx+{off}]")
         elif size == 8 and is_ptr:
@@ -1479,21 +1590,123 @@ class FuncGen:
             raise CodegenError(
                 f"函数 {self.name}: 写成员 {basename}.{memname} 时"
                 f"找不到结构体布局（类型未知）")
+        # struct 数组元素基址（extra="a[0]"，_struct_of 特判返回
+        # ("@arrayelem", (base, idx))）：先把元素地址算进 rdx，
+        # 成员偏移照常往上加。
+        arrayelem = None
+        if isinstance(lay, tuple):
+            arrayelem = lay[1]
+            ety = _elem_type_of(self.ty_of(arrayelem[0]))
+            elay, _d = self._struct_layout_of_type(ety)
+            lay = elay
         info = lay["members"].get(memname)
         if info is None:
             raise CodegenError(
                 f"函数 {self.name}: 结构体没有成员 {memname!r}")
         off, size, is_ptr = info
-        if deref:
+        if arrayelem is not None:
+            base, idx = arrayelem
+            esz = self._elem_stride(self.ty_of(base))
+            self.lea_base("rdx", base)
+            if esz in (1, 2, 4, 8):
+                self.line(f"add rdx, {idx * esz}")
+            else:
+                # 非 2 幂步长：GAS 的三操作数 imul 只支持寄存器，
+                # imul rcx, 立即数 会报 operand type mismatch
+                # （实测 struct Stu 步长 20 直接汇编失败）。
+                # 先 mov 立即数进寄存器再乘。
+                self.line(f"mov ecx, {idx}")
+                self.line(f"imul rcx, {esz}")
+                self.line("add rdx, rcx")
+        elif deref:
             self.load_operand("rdx", basename)
         else:
             self.lea_base("rdx", basename)
+        # 字符串字面量写进 char[] 成员（struct Stu a[0]={"ccc",..}）：
+        # 不能走标量路径（check_operand 报"字符串字面量不支持"），
+        # 逐字节写入 + \0，同 char 数组字符串初始化。
+        if isinstance(value, str) and value.startswith('"'):
+            text = self._unescape_str(value)
+            self.load_operand("ecx", "0")
+            for bi in range(len(text) + 1):
+                ch = text[bi] if bi < len(text) else "\0"
+                self.line(f"mov BYTE PTR [rdx+{off + bi}], "
+                          f"{ord(ch) & 0xFF}")
+            return
+        # 宽度必须跟成员走（union 里 char c 和 int i 共享 offset 0）：
+        # 写 1 字节成员用 BYTE，否则整字覆盖邻居成员
+        # （实测 union_basic：u.c='Z' 被写成 DWORD，把 u.i 高位
+        # 一并清掉，gcc 打 1094861658 而 csub 打 90）。
         if size == 8 and is_ptr:
             self.load_operand("rax", value)
             self.line(f"mov QWORD PTR [rdx+{off}], rax")
+        elif size == 1:
+            self.load_operand("eax", value)
+            self.line(f"mov BYTE PTR [rdx+{off}], al")
+        elif size == 2:
+            self.load_operand("eax", value)
+            self.line(f"mov WORD PTR [rdx+{off}], ax")
         else:
             self.load_operand("eax", value)
             self.line(f"mov DWORD PTR [rdx+{off}], eax")
+
+    def gen_structcopy(self, ins):
+        """struct 整体赋值：q = p（按宽度逐字拷贝）。
+
+        标量路径只拷 4 字节，struct Point 的 y 直接丢
+        （实测 struct_value_copy：q.y 读出垃圾）。
+        src 可以是变量名或指向结构体的临时量（a[j] load 出的地址）。
+        dst 也可以是 addrof 临时量（struct 数组元素赋值
+        a[0]=a[1]：IR 生成 structcopy t3 t4，两侧都是地址临时量）。
+        """
+        dst, src = ins.dst, ins.a1
+        # 目标地址：优先按指针临时量取槽里的值（addrof 产物），
+        # 否则按 struct 变量取栈地址。
+        if dst in getattr(self, "ptr_names", ()) or \
+                self.kinds.get(dst) == "ptr":
+            self.load_operand("rdx", dst)
+            total = None
+            # 拷贝宽度：从 struct_ptr_of 查（addrof/gen_load 登记），
+            # 或回退到 dst 变量类型。
+            lay = self.struct_ptr_of.get(dst)
+            if lay is not None:
+                total = lay["size"]
+            else:
+                dty = self.ty_of(dst)
+                lay2, _ = self._struct_layout_of_type(dty)
+                total = lay2["size"] if lay2 else None
+            if total is None:
+                raise CodegenError(
+                    f"函数 {self.name}: structcopy 的目标 '{dst}' "
+                    "宽度未知")
+        else:
+            dty = self.ty_of(dst)
+            lay, _ = self._struct_layout_of_type(dty)
+            if lay is None:
+                raise CodegenError(
+                    f"函数 {self.name}: structcopy 的目标 '{dst}' "
+                    "不是结构体")
+            total = lay["size"]
+            self.lea_base("rdx", dst)          # 目标地址
+        # 源：普通变量用 lea_base；临时量（指针）直接 load 64 位
+        if src in getattr(self, "ptr_names", ()) or \
+                self.kinds.get(src) == "ptr":
+            self.load_operand("rax", src)
+        else:
+            self.lea_base("rax", src)
+        # 按 8 字节块拷，尾巴 4 字节单独一次
+        off = 0
+        while off + 8 <= total:
+            self.line(f"mov rcx, QWORD PTR [rax+{off}]")
+            self.line(f"mov QWORD PTR [rdx+{off}], rcx")
+            off += 8
+        if total - off >= 4:
+            self.line(f"mov ecx, DWORD PTR [rax+{off}]")
+            self.line(f"mov DWORD PTR [rdx+{off}], ecx")
+            off += 4
+        for k in range(off, total):
+            self.line(f"mov cl, BYTE PTR [rax+{k}]")
+            self.line(f"mov BYTE PTR [rdx+{k}], cl")
 
     def gen_load(self, ins):
         base, idx = ins.a1, ins.a2
@@ -1514,9 +1727,19 @@ class FuncGen:
             self.lea_base("rdx", base)
             if _is_int_literal(idx):
                 self.line(f"lea rax, [rdx+{int(idx) * esz}]")
-            else:
+            elif esz in (1, 2, 4, 8):
                 self.load_operand("ecx", idx)
                 self.line(f"lea rax, [rdx+rcx*{esz}]")
+            else:
+                # 非 2 幂步长（struct Stu 20 字节）不能当 scale 用，
+                # 否则汇编器报 "not a valid base/index expression"
+                # （实测 struct_sort 全链失败）。
+                # 索引按 32 位加载再零扩展到 rcx：load_operand("rcx")
+                # 会对 int 变量生成 mov rcx, DWORD PTR（64 位寄存器配
+                # 32 位内存读，汇编器报 operand type mismatch）。
+                self.load_operand("ecx", idx)
+                self.line(f"imul rcx, {esz}")
+                self.line(f"lea rax, [rdx+rcx]")
             off = self.slot(ins.dst)
             self.line(f"mov QWORD PTR [rbp-{off}], rax")
             self.ptr_names.add(ins.dst)
@@ -1573,6 +1796,14 @@ class FuncGen:
         # 形参 int a[][3] 的 &a[i] 要 12（一行），load 的扁平索引要 4。
         # 混用会把 a[i] 的地址算错（实测 sum2 得 18）。
         esz = _elem_size(ty) if ty is not None else 4
+        # struct 数组的元素步长 = 结构体大小：_elem_size 只认标量
+        # （struct Stu 回退 4），&a[1] 会算成 base+4 与 a[0] 重叠
+        # （实测 structcopy 拷错位、name 乱码）。这里拿得到
+        # self.structs，按元素类型查布局。
+        elem_ty = _elem_type_of(ty) if ty is not None else None
+        lay0, _ = self._struct_layout_of_type(elem_ty)
+        if lay0 is not None:
+            esz = lay0["size"]
 
         self.lea_base("rdx", base)
         if _is_int_literal(idx):
@@ -1752,6 +1983,20 @@ def split_functions(code):
         if ins.op == "label" and ins.extra.startswith("end func"):
             cur = None
             continue
+        # static 局部段（global fn_static_x: ... end global ...）
+        # 嵌在函数体内部。函数体里的全局段照常抽出，但 cur
+        # 不能清掉——后续指令仍属于这个函数。
+        if ins.op == "label" and ins.extra.startswith("end global"):
+            if gname is not None:
+                globals_.append((gname, ginstrs))
+            gname, ginstrs = None, None
+            continue
+        if ins.op == "label" and ins.extra.startswith("global "):
+            if gname is not None:
+                globals_.append((gname, ginstrs))
+            gname = ins.extra[len("global "):].strip()
+            ginstrs = []
+            continue
         if ins.op == "label" and ins.extra.startswith("func "):
             cur = ins.extra[len("func "):].strip()
             if cur in funcs:
@@ -1759,12 +2004,9 @@ def split_functions(code):
             funcs[cur] = []
             order.append(cur)
             continue
-        if ins.op == "label" and ins.extra.startswith("global "):
-            # 进入新的一段全局声明
-            if gname is not None:
-                globals_.append((gname, ginstrs))
-            gname = ins.extra[len("global "):].strip()
-            ginstrs = []
+        if cur is not None and gname is None:
+            # 函数体里的普通指令（static 全局段已闭合）
+            funcs[cur].append(ins)
             continue
         if cur is None:
             # 不属于任何函数：要么在 global 段里，要么真的是孤儿
@@ -1772,7 +2014,12 @@ def split_functions(code):
                 ginstrs.append(ins)
                 continue
             raise CodegenError(f"函数体外的指令: {ins}")
-        funcs[cur].append(ins)
+        # 函数体内且全局段闭合：普通函数指令
+        if gname is None:
+            funcs[cur].append(ins)
+            continue
+        # 函数体内但全局段开着：static 段的初始化指令
+        ginstrs.append(ins)
     if gname is not None:
         globals_.append((gname, ginstrs))
     return [(n, funcs[n]) for n in order], globals_
@@ -1934,6 +2181,11 @@ def gen_global_data(global_inits, types):
                             f"全局数组 {name} 的初值不是常量，后端不支持")
             # 补零到 total
             elems = [vals.get(i, 0) for i in range(total)]
+            # 全零初始化（int memo[50]; 或 ={0}）不需要 .data：
+            # .bss 就是全零段，省 200 字节还和 gcc 行为一致。
+            if not any(e for e in elems):
+                bss.append((label, nbytes))
+                continue
             data.append((label, elems, esz))
             continue
         if not instrs:
@@ -2020,7 +2272,9 @@ def compile_source(src, optimize=False, verbose=False):
     except ParseError as e:
         raise CodegenError(f"语法错误：{e}")
 
-    diags = analyze(prog)
+    # includes 必须传：不传的话 analyze 不知道 <stdio.h> 等，W25 会把
+    # 每个 printf/scanf 都报成"没包含头文件"（/api/run 假告警，实测）。
+    diags = analyze(prog, includes=pr.includes)
     errs = [d for d in diags if d.level == "error"]
     for d in diags:
         if d.level != "error":

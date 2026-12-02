@@ -28,6 +28,8 @@ class Program(Node):
     decls: list = field(default_factory=list)
     # typedef enum 登记的成员名（int 常量），语义层 E1 检查要用
     enum_consts: set = field(default_factory=set)
+    # 枚举成员名 -> 整数值（含显式 = 赋值），IR 生成常量要用
+    enum_values: dict = field(default_factory=dict)
 
 
 # 标准库常量宏的名字集合。parser 用它排除"NULL 被当成类型名"的误判
@@ -315,6 +317,9 @@ class Parser:
         # success/failure 是 int 常量，使用处不该报 E1。
         # （实测 address_book 的 `== failure` 被误报 8 条。）
         self.enum_consts = set()
+        # 枚举成员名 -> 整数值。IR/语义层把成员名当常量用，
+        # 不带值的话 c = GREEN 会原样透传成悬空名（实测 enum_switch）。
+        self.enum_values = {}
         # 已出现的变量名，用于区分 (var) 和 (TypeName)
         self.known_vars = set()
         # 当前递归深度，由 enter_nest / leave_nest 维护
@@ -483,6 +488,39 @@ class Parser:
                 self.advance()
                 ty.ptr += 1
             return ty
+        # union/enum 与 struct 同构：union 按最大成员分配（当 struct
+        # 收集），enum 本质是 int。局部 `union U u;` / `enum Color c;`
+        # 走到这里，早期没分支返回 None，语句层报
+        # "无法解析的表达式起始 'union'"（实测 union_basic）。
+        if t.kind == Tok.KW and t.value == "union":
+            self.advance()
+            if self.at("{"):
+                return Type(base="struct")
+            name = self.expect_kind(Tok.IDENT, "联合体名").value
+            ty = Type(base="struct " + name)
+            while self.at("*"):
+                self.advance()
+                ty.ptr += 1
+            return ty
+        if t.kind == Tok.KW and t.value == "enum":
+            self.advance()
+            if self.at_kind(Tok.IDENT):
+                self.advance()
+            if self.at("{"):
+                # 内联定义体直接吃掉，类型仍是 int
+                depth = 1
+                self.advance()
+                while depth > 0 and not self.at_kind(Tok.EOF):
+                    if self.at("{"):
+                        depth += 1
+                    elif self.at("}"):
+                        depth -= 1
+                    self.advance()
+            ty = Type(base="int")
+            while self.at("*"):
+                self.advance()
+                ty.ptr += 1
+            return ty
         # typedef 出来的名字（Node / LinkList / DWORD 等）在语法层就是 IDENT。
         # 判据：IDENT 后面跟 IDENT 或 * 或 WINAPI 之类，说明前者是类型。
         if t.kind == Tok.IDENT and (
@@ -544,6 +582,7 @@ class Parser:
         # 枚举成员在解析 typedef enum 时才登记，
         # 必须在循环结束后再挂到 prog（早期放在循环前，永远是空集）
         prog.enum_consts = set(self.enum_consts)
+        prog.enum_values = dict(self.enum_values)
         return prog
 
     def _recover_to_next_decl(self):
@@ -608,6 +647,74 @@ class Parser:
         # typedef struct {...} Node, *LinkList;  真实作业的标配
         if self.cur.kind == Tok.KW and self.cur.value == "typedef":
             return self.parse_typedef()
+
+        # 裸的 enum 定义：enum Color { RED, GREEN };（不带 typedef）。
+        # 学生写枚举几乎都这么写。早期这里不认，parse_type 返回 None，
+        # 报"期望类型声明，实际是 'enum'"，枚举常量全部丢失
+        # （实测 enum_switch：c = GREEN 变成悬空名，全局初始化报错）。
+        # 值登记进 enum_consts；enum 标签的类型按 int 处理。
+        if (self.cur.kind == Tok.KW and self.cur.value == "enum"
+                and (self.peek().value == "{"
+                     or (self.peek().kind == Tok.IDENT
+                         and self.peek(2).value == "{"))):
+            self.advance()                      # enum
+            tag = ""
+            if self.at_kind(Tok.IDENT):
+                tag = self.advance().value
+            self.expect("{")
+            val = 0
+            while not self.at("}") and not self.at_kind(Tok.EOF):
+                if self.at_kind(Tok.IDENT):
+                    name = self.advance().value
+                    if self.at("="):
+                        self.advance()
+                        if self.cur.kind == Tok.NUM:
+                            val = int(self.advance().value, 0)
+                        elif self.cur.value == "-":
+                            self.advance()
+                            val = -int(self.advance().value, 0)
+                    self.enum_consts.add(name)
+                    self.enum_values[name] = val
+                    if tag:
+                        self.known_types.add(tag)
+                    val += 1
+                if self.at(","):
+                    self.advance()
+                    continue
+                break
+            self.expect("}")
+            # 可选的变量声明：enum Color { ... } c, d;
+            # （gcc 里这是合法写法，罕见但顺手支持：按 int 变量解析）
+            if self.at_kind(Tok.IDENT) and self.peek().value != ";":
+                from parser import Type, VarDecl
+                ty = Type(base="int")
+                return self.parse_decl_group(
+                    ty, self.cur.value,
+                    Token(Tok.IDENT, self.cur.value,
+                          self.cur.line, self.cur.col))
+            self.expect(";")
+            return StructDef(line=self.cur.line, col=self.cur.col,
+                              tag=tag, members=[])
+
+        # 裸的 union 定义：union U { int i; char c; };（不带 typedef）。
+        # 语法层与 struct 完全同构，语义上 union 成员共享一块内存，
+        # 这里按 struct 收集成员（后端按最大成员分配）。
+        # 早期不认：错误恢复把整个 main 打碎成碎片，
+        # 报"没有 main 函数"（实测 union_basic）。
+        if (self.cur.kind == Tok.KW and self.cur.value == "union"
+                and (self.peek().value == "{"
+                     or (self.peek().kind == Tok.IDENT
+                         and self.peek(2).value == "{"))):
+            self.advance()                      # union
+            tag = ""
+            if self.at_kind(Tok.IDENT):
+                tag = self.advance().value
+            members = self._parse_struct_body()
+            self.expect(";")
+            sd = StructDef(line=self.cur.line, col=self.cur.col,
+                           tag=tag, members=members)
+            sd.is_union = True
+            return sd
 
         # 裸的 struct 定义：struct node { ... };
         if (self.cur.kind == Tok.KW and self.cur.value == "struct"
@@ -910,6 +1017,10 @@ class Parser:
                 break
             self.expect(";")
             self.enum_consts.update(n for n, _ in members)
+            # typedef enum 显式 = 赋值的值在这里才知道，补登记
+            for n, v in members:
+                if v is not None:
+                    self.enum_values[n] = v
             sd = StructDef(line=kw.line, col=kw.col, tag=tag,
                            members=[])
             sd.is_enum = True

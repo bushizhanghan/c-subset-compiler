@@ -1123,6 +1123,11 @@ class Analyzer:
         if vd.init is not None:
             t = self.check_expr(vd.init)
             sym.initialized = True
+            # 空维度 char 数组（char s[]="hello"）：把文本留给
+            # sizeof_node —— dims=[None] 算不出长度，
+            # sizeof(s) 要打字符数+1（实测 gcc 打 6）。
+            if isinstance(vd.init, Str):
+                sym.init_text = vd.init.value
             # W29：int *ans = malloc(...); 也要记住分配字节数
             _rhs = vd.init
             while isinstance(_rhs, UnOp) and _rhs.op == "cast":
@@ -2247,7 +2252,18 @@ class Analyzer:
             # 情形 2：变量名
             sym = self.scope.lookup(name)
             if sym is not None:
-                return self._sizeof_type(sym.vtype)
+                # 空维度 char 数组（char s[]="hello"）：语义 = 数组
+                # 长度由初始化字符串推（字符数+1）。_sizeof_type 只
+                # 看 dims，dims=[None] 会返回元素尺寸 1
+                # （实测 sizeof(s) 打 1 而 gcc 打 6）。
+                sz = self._sizeof_type(sym.vtype)
+                ty = sym.vtype
+                if sz <= self.TYPE_SIZE.get(
+                        (ty.base or "int"), 4) and not ty.ptr:
+                    init = getattr(sym, "init_text", None)
+                    if init:
+                        return len(init) + 1
+                return sz
             return 4
 
         # 情形 3：其他表达式，先推类型
