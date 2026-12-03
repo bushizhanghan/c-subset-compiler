@@ -750,7 +750,7 @@ pre#run-stderr{color:#ffb0b0;border-top:1px solid var(--line);background:rgba(25
   <div class="brand">
     <span class="logo">&lt;/&gt;</span>
     <b>csub</b>
-    <span class="ver">v2.4.0</span>
+    <span class="ver">v2.4.1</span>
     <span class="tag">C 子集编译器 · 教学版</span>
   </div>
   <div class="grow"></div>

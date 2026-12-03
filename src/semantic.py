@@ -2854,6 +2854,11 @@ class Analyzer:
         vt = sym.vtype
         if vt.array is None and not vt.dims:
             return                    # 不是数组
+        # 指向数组的指针（int (*p)[2]）有 dims 但没有 array，
+        # 它本身是个指针，值来自赋值，谈「元素从没被写过」不成立
+        # （实测 ptr_to_array 用例被 W21 误报）。
+        if vt.ptr > 0 and vt.array is None:
+            return
         if sym.scope_depth <= 0:
             return                    # 全局数组零初始化
         if getattr(sym, "array_written", True):
