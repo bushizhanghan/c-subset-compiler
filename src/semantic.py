@@ -141,6 +141,7 @@ STD_FUNCS = {
     "free": (1, 1, set()), "realloc": (2, 2, set()),
     "strlen": (1, 1, set()), "strcpy": (2, 2, set()),
     "strncpy": (3, 3, set()), "strcmp": (2, 2, set()),
+    "strncmp": (3, 3, set()),
     "strcat": (2, 2, set()), "memset": (3, 3, set()),
     "memcpy": (3, 3, set()), "scanf": (1, 99, "needs_addr_out"),
     "sscanf": (2, 99, "needs_addr_out"),
@@ -2299,13 +2300,23 @@ class Analyzer:
         return elem
 
     def _sizeof_struct(self, sd) -> int:
-        """结构体尺寸 = 各成员尺寸之和（不考虑对齐填充，教学简化）。"""
+        """结构体尺寸 = 按成员宽度对齐后的总大小（和 codegen 的布局一致）。
+
+        早期是紧密相加，sizeof(struct{char;int;char;}) 得 6，
+        gcc 是 12 —— 与 codegen 的 collect_structs 不对齐会两边都错。
+        """
         if sd is None or not sd.members:
             return 4
-        total = 0
+        off = 0
+        max_align = 1
         for mty, _name in sd.members:
-            total += self._sizeof_type(mty)
-        return total or 4
+            size = self._sizeof_type(mty)
+            align = size if size in (1, 2, 4, 8) else 8
+            off = (off + align - 1) // align * align
+            off += size
+            max_align = max(max_align, align)
+        off = (off + max_align - 1) // max_align * max_align
+        return off or 4
 
     def _check_return_type(self, ret):
         """W27：return 的表达式类型与函数声明返回类型不匹配。

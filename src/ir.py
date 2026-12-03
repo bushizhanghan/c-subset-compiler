@@ -489,12 +489,11 @@ class IRGen:
             # 早期只写显式元素，a[2..4] 是未初始化栈，
             # 读出来随机（实测 rowsum[3]={0} 的 rowsum[1] 每次运行
             # 都不同，matrix_row_ops 三行全错）。gcc 对照打 0。
-            if total > len(flat):
-                pad = self.newtmp()
-                self.emit("=", dst=pad, a1="0", line=vd.line)
-                for idx in range(len(flat), total):
-                    self.emit("store", a1=str(idx), a2=pad,
-                              extra=vd.name, line=vd.line)
+            # 补零直接用字面量 0：全局数组的初值要能当常量收集
+            # （gen_global_data 只认字面量，用临时量会报"初值不是常量"）。
+            for idx in range(len(flat), total):
+                self.emit("store", a1=str(idx), a2="0",
+                          extra=vd.name, line=vd.line)
             return
         # char s[6] = "hello"; 字符串初始化字符数组。
         # 早期走通用路径生成 `s = "hello"`（把字符串当值赋给数组名），
@@ -802,7 +801,17 @@ class IRGen:
                     self.emit("=", dst=t, a1=v, line=e.line)
                 elif cbase in ("float", "double"):
                     self.emit("itof", dst=t, a1=v, line=e.line)
-                elif cbase in ("int", "char", "long", "short"):
+                elif cbase.replace("signed ", "") == "char":
+                    # (char)300 = 44：先截到低 8 位再按 char 符号扩展。
+                    # 早期 char 和 int 一样走 ftoi（32 位恒等），
+                    # 实测 printf("%d",(char)300) 打 300，gcc 打 44。
+                    self.emit("ftoi", dst=t, a1=v, line=e.line)
+                    self.emit("trunc", dst=t, a1=t,
+                              a2="1" if cbase != "unsigned char" else "0",
+                              line=e.line)
+                elif cbase in ("int", "char", "long", "short",
+                               "unsigned char", "unsigned short", "unsigned",
+                               "unsigned int", "unsigned long"):
                     self.emit("ftoi", dst=t, a1=v, line=e.line)
                 else:
                     self.emit("=", dst=t, a1=v, line=e.line)
@@ -966,6 +975,17 @@ class IRGen:
                 idx = self.gen_expr(e.idx)
                 t = self.newtmp()
                 self.emit("load", dst=t, a1=t_addr, a2=idx, line=e.line)
+                return t
+            # (*p)[i] / (*(row+2))[1]：先解引用再下标 = 直接在 p 上下标。
+            # 指针指向数组时 *p 不产生新值（C 里它就是那块数组本身，
+            # 语义上等于同一地址），单独发 deref 会按 4 字节把行内
+            # 第一个 int 当指针读，得到野地址（实测 ptr_columns 报
+            # "对非数组/非指针 't12' 做下标访问"）。
+            if isinstance(e.base, UnOp) and e.base.op == "*":
+                ptr = self.gen_expr(e.base.operand)
+                idx = self.gen_expr(e.idx)
+                t = self.newtmp()
+                self.emit("load", dst=t, a1=ptr, a2=idx, line=e.line)
                 return t
             base = self.gen_expr(e.base)
             idx = self.gen_expr(e.idx)

@@ -31,7 +31,7 @@ from semantic import analyze, Diag            # noqa: E402
 from preprocess import preprocess             # noqa: E402
 
 MAX_SRC = 200_000          # 200KB，防止误粘贴大文件把内存打满
-CM_DIR = os.path.join(HERE, "cm")   # 编辑器静态资源（CodeMirror）
+CM_DIR = os.path.join(getattr(sys, "_MEIPASS", HERE), "cm")   # 编辑器静态资源（CodeMirror）
 
 
 def check_text(raw):
@@ -750,7 +750,7 @@ pre#run-stderr{color:#ffb0b0;border-top:1px solid var(--line);background:rgba(25
   <div class="brand">
     <span class="logo">&lt;/&gt;</span>
     <b>csub</b>
-    <span class="ver">v2.3.0</span>
+    <span class="ver">v2.4.0</span>
     <span class="tag">C 子集编译器 · 教学版</span>
   </div>
   <div class="grow"></div>

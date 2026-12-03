@@ -315,10 +315,18 @@ def collect_structs(prog):
                     "array_members": arr_mem}
         for mty, mname in members:
             size = _type_size(mty)
+            # 自然对齐：成员起点对齐到自身宽度（char 1 / int 4 /
+            # 指针 8）。早期紧密排列，sizeof(struct{char;int;char;})
+            # 得 6，gcc 是 12（实测 sizeof_struct）。
+            align = size if size in (1, 2, 4, 8) else 8
+            off = (off + align - 1) // align * align
             table[mname] = (off, size, getattr(mty, "ptr", 0) > 0)
             if _is_array(mty):
                 arr_mem.add(mname)
             off += size
+        max_align = max([t[1] for t in table.values()
+                         if t[1] in (1, 2, 4, 8)] or [1])
+        off = (off + max_align - 1) // max_align * max_align
         return {"members": table, "size": off,
                 "array_members": arr_mem}
 
@@ -397,7 +405,9 @@ def _is_array(ty):
     # int (*row)[2] 是"指向数组的指针"，dims 里存的是它指向的行宽
     # （见 parser 的 _try_parse_fnptr_decl）。它本身不是数组，
     # 按数组分配会让 `row = m` 报「不能给数组名赋值」（实测 ptr_columns）。
-    if getattr(ty, "ptr", 0):
+    # 但 int *p[3]（元素是指针的数组）也是 ptr=1 dims=[3]——区别在
+    # array 字段：数组后缀在 parser 里记进 array，指针到数组不记。
+    if getattr(ty, "ptr", 0) and getattr(ty, "array", None) is None:
         return False
     if getattr(ty, "dims", None):
         return True
@@ -611,7 +621,13 @@ class FuncGen:
             ty = ptypes.get(p) or self.ty_of(p)
             if ty is None:
                 continue
-            if _is_array(ty):
+            # _is_array 对 ptr>0 一律返回 False（指针不是数组），
+            # 但 int (*a)[3] 这种"指向数组的指针"形参也算行指针，
+            # 必须同样标 row_ptr，否则 _elem_stride 按指针数组算成
+            # 8 字节步长，a[i][j] 读到栈垃圾（实测 matrix_ptr_param
+            # 打出 1200114618 而非 21）。
+            if _is_array(ty) or (getattr(ty, "ptr", 0)
+                                 and (getattr(ty, "dims", None) or [])):
                 # 数组形参退化成指针。int a[][3] 的 dims=[3] 是行宽，
                 # 保留在类型上（ptr 归一成 1）——gen_addrof 的步长
                 # 靠它算一行几个元素（实测丢掉后 sum2 得 18 而非 21）。
@@ -1089,6 +1105,17 @@ class FuncGen:
                 self.float_tmps.discard(ins.dst)
             return
 
+        if op == "trunc":
+            # (char)x 的窄化：a2=1 → movsbl（有符号扩展），0 → movzx。
+            # 只截低 8 位，char 是 1 字节，其余位是垃圾要重扩。
+            self.load_operand("eax", ins.a1)
+            if ins.a2 == "0":
+                self.line("movzx eax, al")
+            else:
+                self.line("movsx eax, al")
+            self.store_reg(ins.dst)
+            return
+
         if op == "call":
             self.gen_call(ins)
             return
@@ -1209,6 +1236,15 @@ class FuncGen:
         base = (ty.base or "int").replace("struct ", "")
         if getattr(ty, "ptr", 0) > 1:
             return 8                 # 指针的指针
+        # int (*row)[2]：指向一整行数组，p+1 前进 行宽（2*4=8），
+        # 不是 4。早期按标量 4 算，row[1] 落到第 2 个 int 上
+        # （实测 ptr_columns 打出 3 4 而非 3 6）。
+        _dims = list(getattr(ty, "dims", None) or [])
+        if _dims and getattr(ty, "ptr", 0) and not getattr(ty, "row_ptr", False):
+            n = 1
+            for d in _dims:
+                n *= int(d)
+            return n * _scalar_size(getattr(ty, "base", "") or "int")
         if base.startswith("struct") or base in self.structs:
             lay, _ = self._struct_layout_of_type(
                 type("T", (), {"base": ty.base, "ptr": 0})())
@@ -1393,6 +1429,13 @@ class FuncGen:
             elif _is_int_literal(ins.a2):
                 self.line(f"mov eax, {ins.a2}")
                 self.line("cvtsi2ss xmm1, eax")
+                self.line(f"{fop} xmm0, xmm1")
+            elif ins.a2 in self.slots:
+                # 整数临时量当浮点右操作数：frac + (c-'0')*scale 里
+                # (c-'0')*scale 的左边是 int 临时量 t11，直接报
+                # "右操作数 t12 无法识别"（实测 str_to_float 编译被拒）。
+                # 按 int 读出来再 cvtsi2ss 提升，和 C 的隐式转换一致。
+                self.line(f"cvtsi2ss xmm1, DWORD PTR [rbp-{self.slot(ins.a2)}]")
                 self.line(f"{fop} xmm0, xmm1")
             else:
                 raise CodegenError(

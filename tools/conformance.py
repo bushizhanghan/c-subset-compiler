@@ -637,7 +637,7 @@ def run_gcc(src, stdin_data):
     exe = os.path.join(d, "t.exe")
     open(c, "w", encoding="utf-8", newline="\n").write(src)
     r = subprocess.run(["gcc", "-w", "-O0", "-o", exe, c],
-                       capture_output=True, encoding="utf-8", timeout=120)
+                       capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     if r.returncode != 0:
         return None, "gcc 编译失败: " + (r.stderr or "")[:200]
     try:
@@ -674,7 +674,7 @@ def run_csub(src, stdin_data):
             os.remove(f)
     try:
         r = subprocess.run([PY, "tools/codegen.py", c, "-o", s],
-                           capture_output=True, encoding="utf-8", timeout=120)
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=120)
         if not os.path.exists(s) or os.path.getsize(s) == 0:
             err = (r.stdout + r.stderr).strip()
             lines = [l for l in err.splitlines()
@@ -683,7 +683,7 @@ def run_csub(src, stdin_data):
         cmd = [PY, "tools/asm_run.py", s, "--quiet"]
         if stdin_data is not None:
             cmd += ["--stdin", stdin_data]
-        r2 = subprocess.run(cmd, capture_output=True, encoding="utf-8",
+        r2 = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
                             timeout=120)
         out = r2.stdout
         lines = [l for l in out.splitlines() if l.strip()]
